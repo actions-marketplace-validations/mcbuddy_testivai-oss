@@ -1,6 +1,6 @@
 {
   "name": "@testivai/witness",
-  "version": "2.0.1",
+  "version": "2.7.3",
   "description": "Local-first visual regression testing: CLI, diff engine, baselines and self-contained HTML report. No account, nothing uploaded.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -93,18 +93,15 @@
     "chrome-remote-interface": "^0.34.0",
     "commander": "^14.0.3",
     "inquirer": "^8.2.6",
-    "ora": "^9.4.1",
-    "pngjs": "^7.0.0",
-    "ws": "^8.21.3"
+    "pngjs": "^7.0.0"
   },
   "devDependencies": {
     "@types/inquirer": "^8.2.10",
     "@types/jest": "^30.0.0",
-    "@types/node": "^20.0.0",
+    "@types/node": "^20.19.43",
     "@types/pngjs": "^6.0.5",
-    "@types/ws": "^8.0.0",
-    "jest": "^30.4.2",
-    "ts-jest": "^29.4.12",
+    "jest": "^30.5.2",
+    "ts-jest": "^29.4.15",
     "typescript": "^6.0.3"
   },
   "engines": {

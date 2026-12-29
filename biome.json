@@ -1,5 +1,5 @@
 {
-	"$schema": "https://biomejs.dev/schemas/2.5.6/schema.json",
+	"$schema": "https://biomejs.dev/schemas/2.5.13/schema.json",
 	"vcs": {
 		"enabled": true,
 		"clientKind": "git",
@@ -62,7 +62,17 @@
 		{
 			"includes": [
 				"packages/witness/src/utils/framework-detect.ts",
-				"packages/witness/src/utils/template-generator.ts"
+				"packages/witness/src/utils/template-generator.ts",
+				"action/src/__tests__/review-action.test.ts",
+				"action/src/__tests__/publish-action.test.ts",
+				"action/src/__tests__/publish-docs.test.ts",
+				"packages/mcp/src/__tests__/registry-publish.test.ts",
+				"action/src/missing-report.ts",
+				"action/src/__tests__/missing-results.test.ts",
+				"action/src/__tests__/report-after-failure-docs.test.ts",
+				"action/src/__tests__/release-action-workflow.test.ts",
+				"packages/playwright/src/reporter.ts",
+				"packages/playwright/src/__tests__/unit/report-on-failure.spec.ts"
 			],
 			"linter": {
 				"rules": {

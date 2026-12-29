@@ -12,14 +12,16 @@ is that answer.
 ## Who builds this
 
 TestivAI is built by **[Budi Sugianto](https://github.com/mcbuddy)**, a solo
-developer. There is no company behind it, no funding round, and no sales team —
-which is exactly why there's no hosted service to upsell you and no pricing page
-waiting to appear.
+developer. There is no company behind it, no funding round, and no sales team.
+TestivAI is [free to use](./philosophy.md#free-and-open-source), including
+commercially.
 
 It exists because visual regression tools kept failing the same way: a diff says
 *0.4% of pixels changed* and you're left squinting at two screenshots trying to
-work out whether it matters. Pairing every screenshot with the DOM and computed
-styles turns that into an answer.
+work out whether it matters. Pairing the screenshot with the DOM and, from most
+adapters, each element's computed styles turns that into a reading you can act
+on: a structural change, a style-only change, likely render noise, or styles not
+compared.
 
 ## Release cadence
 
@@ -28,8 +30,6 @@ The honest evidence, rather than a promise:
 | | |
 |---|---|
 | First release | 20 March 2026 |
-| `@testivai/witness` versions published | 18 |
-| GitHub releases across all packages | 70+ |
 | Published registries | npm (5 packages), PyPI, RubyGems |
 
 Current versions and every release note are on the

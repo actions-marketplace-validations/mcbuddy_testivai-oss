@@ -74,27 +74,35 @@ describe('compareAll with style fingerprints (integration)', () => {
       baselineHash?: string;
       candidateHash?: string;
       withMaps?: boolean;
+      /** Isolated single pixels spread over the page (the render-noise shape) instead of one solid block. */
+      specks?: boolean;
+      /** The button's autoMarginStyleHash on each side (absent when undefined). */
+      baselineAuto?: string;
+      candidateAuto?: string;
     } = {},
   ) {
-    const { baselineHash = 'aaaa', candidateHash = 'aaaa', withMaps = true } = opts;
+    const { baselineHash = 'aaaa', candidateHash = 'aaaa', withMaps = true, specks = false } = opts;
     const bDir = path.join(root, '.testivai', 'baselines', name);
     const tDir = path.join(root, '.testivai', 'temp', name);
     fs.mkdirSync(bDir, { recursive: true });
     fs.mkdirSync(tDir, { recursive: true });
-    // Same DOM both sides; different pixels (the stylesheet-change shape)
+    // Same DOM both sides; different pixels (the stylesheet-change shape, or scattered specks)
+    const rects = specks
+      ? Array.from({ length: 24 }, (_, i) => ({ x: 8 + (i % 6) * 36, y: 8 + Math.floor(i / 6) * 36, width: 1, height: 1 }))
+      : [{ x: 20, y: 20, width: 100, height: 40 }];
     fs.writeFileSync(path.join(bDir, 'screenshot.png'),
-      makePng(W, H, undefined, [{ rect: { x: 20, y: 20, width: 100, height: 40 }, color: BLUE }]));
+      makePng(W, H, undefined, rects.map((rect) => ({ rect, color: BLUE }))));
     fs.writeFileSync(path.join(tDir, 'screenshot.png'),
-      makePng(W, H, undefined, [{ rect: { x: 20, y: 20, width: 100, height: 40 }, color: RED }]));
+      makePng(W, H, undefined, rects.map((rect) => ({ rect, color: RED }))));
     fs.writeFileSync(path.join(bDir, 'dom.html'), DOM);
     fs.writeFileSync(path.join(tDir, 'dom.html'), DOM);
     if (withMaps) {
-      const map = (h: string) => [
+      const map = (h: string, auto?: string) => [
         { path: 'body', x: 0, y: 0, width: W, height: H, styleHash: 'ffff' },
-        { path: 'body > button.cta', x: 20, y: 20, width: 100, height: 40, styleHash: h },
+        { path: 'body > button.cta', x: 20, y: 20, width: 100, height: 40, styleHash: h, ...(auto ? { autoMarginStyleHash: auto } : {}) },
       ];
-      fs.writeFileSync(path.join(bDir, 'elements.json'), JSON.stringify(map(baselineHash)));
-      fs.writeFileSync(path.join(tDir, 'elements.json'), JSON.stringify(map(candidateHash)));
+      fs.writeFileSync(path.join(bDir, 'elements.json'), JSON.stringify(map(baselineHash, opts.baselineAuto)));
+      fs.writeFileSync(path.join(tDir, 'elements.json'), JSON.stringify(map(candidateHash, opts.candidateAuto)));
     }
   }
 
@@ -123,8 +131,11 @@ describe('compareAll with style fingerprints (integration)', () => {
     expect(result.autoPassed).toBeUndefined();
   });
 
-  it('true render noise (digests match) keeps the hint and auto-pass path', () => {
-    writeSnapshot('true-noise', { baselineHash: 'aaaa', candidateHash: 'aaaa' });
+  // Render noise is scattered pixels. A solid block that changed colour with
+  // matching digests is concentrated in one area, not noise: it stays changed
+  // (style-check-semantics.test.ts).
+  it('true render noise (digests match, scattered pixels) keeps the hint and auto-pass path', () => {
+    writeSnapshot('true-noise', { baselineHash: 'aaaa', candidateHash: 'aaaa', specks: true });
 
     const [result] = compareAll({
       projectRoot: root,
@@ -133,6 +144,33 @@ describe('compareAll with style fingerprints (integration)', () => {
     });
     expect(result.dom!.styleCheck).toBe('match');
     expect(result.autoPassed).toBe('noise');
+  });
+
+  // agent-visual-benchmark study 2: drifted fonts moved a `.me-auto` list's
+  // used margin by 3 px, and the list read as restyled. The digests differ
+  // only by that used value; the auto-margin digests are the same.
+  it('drift through an auto margin: both sides carry autoMarginStyleHash, so styles match', () => {
+    writeSnapshot('navbar-drift', { baselineHash: 'aaaa', candidateHash: 'bbbb', baselineAuto: 'dddd', candidateAuto: 'dddd', specks: true });
+
+    const [result] = compareAll({ projectRoot: root, reportDir });
+    expect(result.dom!.styleCheck).toBe('match');
+    expect(result.dom!.styleChanges).toBeUndefined();
+    expect(result.dom!.noiseHint).toBe(true);
+  });
+
+  it('a real change on an element with an auto margin is still a mismatch', () => {
+    writeSnapshot('navbar-restyled', { baselineHash: 'aaaa', candidateHash: 'bbbb', baselineAuto: 'dddd', candidateAuto: 'eeee' });
+
+    const [result] = compareAll({ projectRoot: root, reportDir });
+    expect(result.dom!.styleCheck).toBe('mismatch');
+    expect(result.dom!.styleChanges).toEqual({ count: 1, elements: ['body > button.cta'] });
+  });
+
+  it('a baseline captured before autoMarginStyleHash existed compares styleHash, as before (re-approve to get the fix)', () => {
+    writeSnapshot('navbar-old-baseline', { baselineHash: 'aaaa', candidateHash: 'bbbb', candidateAuto: 'dddd', specks: true });
+
+    const [result] = compareAll({ projectRoot: root, reportDir });
+    expect(result.dom!.styleCheck).toBe('mismatch');
   });
 
   it('without element maps the hint fires with styleCheck unavailable (legacy behavior, labeled)', () => {

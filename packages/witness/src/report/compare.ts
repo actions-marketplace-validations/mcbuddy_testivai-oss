@@ -11,12 +11,20 @@ import { diff as diffEngine } from '../diff';
 import { domDiff } from '../diff/dom-diff';
 import { BaselineStore, resolveBaselinesDir } from '../baselines/store';
 import type { SnapshotDomSignal, SnapshotResult, SnapshotStatus } from './results';
+import { diffShape } from './diff-shape';
 import {
   type CapturedMaskRect,
   type MaskSpec,
   resolveMasks,
 } from '../diff/mask';
 import type { RegionOptions } from '../diff/types';
+import { type EnvironmentPolicy, readEnvironment } from '../capture/environment';
+import { parseHealth } from '../capture/health';
+import { normalizeElementIdAttributes } from '../capture/element-map';
+import { diffEnvironments } from './environment';
+import { healthAllowsTolerances, isUnhealthyCapture, snapshotCaptureHealth } from './health';
+import { type RgbaImage, renderThumbnail, thumbnailArea } from './thumbnail';
+import { makeShiftCheck } from './shift-check';
 import {
   attributeRegions,
   compareStyleHashes,
@@ -48,6 +56,23 @@ export interface CompareOptions {
    * that would otherwise poison the noise hint.
    */
   volatileAttributes?: string[];
+  /**
+   * config `environmentPolicy`. 'strict' makes a snapshot whose rendering
+   * environment changed since the baseline changed, whatever its pixels
+   * say; 'warn' (default) and 'separate' never change a status here.
+   */
+  environmentPolicy?: EnvironmentPolicy;
+}
+
+/**
+ * Whether two captures built their element paths the same way: the same
+ * `elementIdAttributes` (order included, it is the precedence), absent
+ * meaning unset.
+ */
+export function sameElementIdAttributes(a: unknown, b: unknown): boolean {
+  const x = normalizeElementIdAttributes(a);
+  const y = normalizeElementIdAttributes(b);
+  return x.length === y.length && x.every((name, i) => name === y[i]);
 }
 
 /** The mask-related slice of a capture's metadata.json (all optional). */
@@ -87,7 +112,19 @@ export interface PassCriteria {
   maxDiffPercent?: number;
   /** Pass when changed-pixel count is at or below this. Unset = ignored. */
   maxDiffPixels?: number;
-  /** Auto-pass DOM-identical diffs (the noise hint) up to noiseMaxDiffPercent. Default false. */
+  /**
+   * Auto-pass likely render noise up to noiseMaxDiffPercent: only when the
+   * DOM is identical (dom.noiseHint) AND the computed styles were compared
+   * and match (dom.styleCheck 'match') AND the diff is not concentrated in
+   * one area (see diffShape). A diff whose styles were not compared
+   * ('unavailable' or missing) or changed ('mismatch'), or whose regions all
+   * sit in one area (a bad capture, or a change the style check does not
+   * cover), stays 'changed' for a human. No criterion passes an unhealthy
+   * capture (captureHealth, a font or stylesheet that failed to load) whose
+   * pixels differ, except maxDiffPercent, maxDiffPixels and shiftTolerance
+   * when both sides failed the same way (captureHealth.sameOnBothSides);
+   * this one never does. Default false.
+   */
   noiseAutoPass?: boolean;
   /** Upper bound (diff %, 0-100) for noiseAutoPass. Default 1. */
   noiseMaxDiffPercent?: number;
@@ -128,7 +165,10 @@ export function compareAll(options: CompareOptions): SnapshotResult[] {
     fs.writeFileSync(currentPath, tempBuffer);
 
     if (!store.exists(name)) {
-      // New snapshot — no baseline to compare against
+      // New snapshot — no baseline to compare against. Its health is said
+      // before anyone approves it: an unhealthy first capture must not
+      // become the baseline.
+      const firstHealth = snapshotCaptureHealth(null, parseHealth(store.readTempMetadata(name)?.health));
       results.push({
         name,
         status: 'new',
@@ -136,6 +176,7 @@ export function compareAll(options: CompareOptions): SnapshotResult[] {
         diffCount: 0,
         totalPixels: 0,
         currentPath: `images/${name}/current.png`,
+        ...(firstHealth ? { captureHealth: firstHealth } : {}),
       });
       continue;
     }
@@ -152,7 +193,7 @@ export function compareAll(options: CompareOptions): SnapshotResult[] {
     // For simplicity and zero-dep, we do a byte-level comparison first,
     // then fall back to diff engine for actual pixel data.
     const captureMeta = readTempMaskMetadata(projectRoot, name);
-    const result = compareBuffers(
+    const { result, pixels } = compareBuffers(
       baselineBuffer,
       tempBuffer,
       name,
@@ -175,9 +216,35 @@ export function compareAll(options: CompareOptions): SnapshotResult[] {
       result.baselineApprovedAt = baselineMeta.updatedAt ?? baselineMeta.createdAt;
     }
 
-    // DOM-level noise hint. Only meaningful when both sides captured DOM.
-    // For 'passed' (pixel-identical) we skip the work — it's already the
-    // strongest possible signal.
+    // Capture provenance: the environment each side was captured in. Only
+    // when both recorded one: an unrecorded side is unknown, not a change.
+    const candidateMeta = store.readTempMetadata(name);
+    const baselineEnv = readEnvironment(baselineMeta?.environment);
+    const candidateEnv = readEnvironment(candidateMeta?.environment);
+    if (baselineEnv && candidateEnv) {
+      const { delta, renderingDelta } = diffEnvironments(baselineEnv, candidateEnv);
+      result.environment = delta.length > 0
+        ? { delta, renderingDelta, baseline: baselineEnv, candidate: candidateEnv }
+        : { delta, renderingDelta };
+      // strict: the environment changed, so the baseline no longer gates
+      // this capture, even when the pixels happen to match.
+      if (options.environmentPolicy === 'strict' && renderingDelta.length > 0) {
+        result.status = 'changed';
+        result.environment.policy = 'strict';
+      }
+    }
+
+    // Capture health: what failed to load on each side. Either side recorded
+    // is enough: an unhealthy baseline is called out on every compare against
+    // it. Unrecorded on both sides is not checked: no field.
+    const health = snapshotCaptureHealth(parseHealth(baselineMeta?.health), parseHealth(candidateMeta?.health));
+    if (health) result.captureHealth = health;
+
+    // DOM-level signal. Only meaningful when both sides captured DOM.
+    // Computed whenever the two files differ at all (pixels, dimensions, or
+    // a re-encode with identical pixels), so a passed snapshot whose DOM
+    // changed can say so. Byte-identical 'passed' skips the work —
+    // identical bytes are already the strongest possible signal.
     if (result.status === 'changed') {
       const baselineDom = store.readDom(name);
       const candidateDom = store.readTempDom(name);
@@ -191,10 +258,19 @@ export function compareAll(options: CompareOptions): SnapshotResult[] {
       // Style fingerprint: a stylesheet-only change has an identical DOM
       // but different computed styles — pixels + identical DOM used to
       // read as "likely render noise" (a documented false negative).
-      // The hint now requires the style digests to match; a mismatch is
-      // surfaced as an explicit, attributed "styles changed" signal.
+      // A mismatch clears the hint and is surfaced as an explicit,
+      // attributed "styles changed" signal. Without comparable digests
+      // (styleCheck 'unavailable') the hint stays set, but a
+      // stylesheet-only change is not ruled out: the report labels that
+      // case "styles not compared" and noiseAutoPass never passes it.
       if (domSignal) {
-        const styleComparison = compareStyleHashes(baselineElements, candidateElements);
+        // Paths built with different elementIdAttributes only meet on the
+        // elements no anchor covers: comparing those would be a verdict on
+        // part of the page. Not compared until the baseline is re-approved.
+        const samePaths = sameElementIdAttributes(baselineMeta?.elementIdAttributes, candidateMeta?.elementIdAttributes);
+        const styleComparison = samePaths
+          ? compareStyleHashes(baselineElements, candidateElements)
+          : { status: 'unavailable' as const, changed: [] };
         domSignal.styleCheck = styleComparison.status;
         if (styleComparison.status === 'mismatch') {
           domSignal.styleChanges = {
@@ -203,12 +279,19 @@ export function compareAll(options: CompareOptions): SnapshotResult[] {
           };
           domSignal.noiseHint = false;
         }
+        // An unhealthy capture is never render noise: a font that fell back
+        // or a stylesheet that failed leaves the DOM identical and the
+        // declared styles matching, and only the health record says so.
+        if (isUnhealthyCapture(result)) domSignal.noiseHint = false;
         result.dom = domSignal;
       }
+      // A claimed move must be the same content, moved: paths renumbered by
+      // inserted content can pair look-alike neighbours (shift-check.ts).
+      const confirmShift = pixels ? makeShiftCheck(pixels.baseline, pixels.current, threshold, result.masks ?? []) : undefined;
       if (result.regions && result.regions.length > 0) {
-        result.regions = attributeRegions(result.regions, baselineElements, candidateElements);
+        result.regions = attributeRegions(result.regions, baselineElements, candidateElements, confirmShift);
       }
-      const pageShift = detectPageShift(baselineElements, candidateElements);
+      const pageShift = detectPageShift(baselineElements, candidateElements, undefined, confirmShift);
       if (pageShift) {
         result.pageShift = pageShift;
       }
@@ -216,10 +299,29 @@ export function compareAll(options: CompareOptions): SnapshotResult[] {
       applyPassCriteria(result, passCriteria);
     }
 
+    // The thumbnail is for a snapshot someone has to look at: only once the
+    // status is final, and only for 'changed' (never passed or new).
+    if (result.status === 'changed' && pixels) {
+      writeThumbnail(result, pixels, snapshotImagesDir, name);
+    }
+
     results.push(result);
   }
 
   return results;
+}
+
+/**
+ * Write thumb.png (baseline | current | diff of the changed area, see
+ * report/thumbnail.ts) and record `thumbPath`. Nothing when the diff has no
+ * differing pixel to show.
+ */
+function writeThumbnail(result: SnapshotResult, pixels: ComparedPixels, snapshotImagesDir: string, name: string): void {
+  const area = thumbnailArea(result.regions, pixels.diff);
+  if (!area) return;
+  const strip = renderThumbnail(pixels, area);
+  fs.writeFileSync(path.join(snapshotImagesDir, 'thumb.png'), encodePng(Buffer.from(strip.data.buffer), strip.width, strip.height));
+  result.thumbPath = `images/${name}/thumb.png`;
 }
 
 /**
@@ -238,6 +340,16 @@ export function applyPassCriteria(result: SnapshotResult, criteria: PassCriteria
     shiftTolerance = 0,
   } = criteria;
 
+  // A page whose dimensions changed is never passed, whatever the pixel
+  // counts say: content was added or removed, or the viewport differs. The
+  // zero-count path below used to pass a grown page whose candidate had been
+  // truncated to the baseline's height. A DOM change on its own never
+  // decides the status: visible output is the contract, so the pixels do,
+  // and the report says when a passed snapshot's DOM differs. Under
+  // environmentPolicy "strict", a changed rendering environment is never
+  // passed either.
+  if (result.sizeMismatch || result.environment?.policy === 'strict') return;
+
   // Nothing above the per-pixel threshold: visually identical. Guard on
   // totalPixels — the PNG-decode-failure path reports diffCount 0 with
   // totalPixels 0 and must stay 'changed' for manual investigation.
@@ -247,6 +359,15 @@ export function applyPassCriteria(result: SnapshotResult, criteria: PassCriteria
     return;
   }
 
+  // An unhealthy capture (a font that fell back, a stylesheet that failed,
+  // on either side) whose pixels differ is never passed by a tolerance: the
+  // diff is a glitch of the capture or a broken asset, and the fix is the
+  // page, the server or the test, not a tolerance. Except when both sides
+  // failed the same way (captureHealth.sameOnBothSides, a permanently broken
+  // asset): both images miss the same assets, so the tolerances still
+  // measure the page. Noise auto-pass never applies to an unhealthy capture.
+  if (!healthAllowsTolerances(result)) return;
+
   const withinPercent = result.diffPercent <= maxDiffPercent;
   const withinPixels = maxDiffPixels !== undefined && result.diffCount <= maxDiffPixels;
   if (withinPercent || withinPixels) {
@@ -255,7 +376,20 @@ export function applyPassCriteria(result: SnapshotResult, criteria: PassCriteria
     return;
   }
 
-  if (noiseAutoPass && result.dom?.noiseHint && result.diffPercent <= noiseMaxDiffPercent) {
+  // Likely render noise: identical DOM AND computed styles compared and
+  // equal. 'unavailable' (or a missing styleCheck from older results) means
+  // a stylesheet-only change is not ruled out, so it stays for a human.
+  // Render noise is also scattered: regions that all sit in one area are a
+  // bad capture or a change the style check does not cover, so they stay
+  // too. The size bound is noiseMaxDiffPercent, not diffShape's 1%.
+  if (
+    noiseAutoPass &&
+    !isUnhealthyCapture(result) &&
+    result.dom?.noiseHint === true &&
+    result.dom.styleCheck === 'match' &&
+    result.diffPercent <= noiseMaxDiffPercent &&
+    diffShape(result).kind !== 'concentrated'
+  ) {
     result.status = 'passed';
     result.autoPassed = 'noise';
     return;
@@ -296,7 +430,9 @@ function computeDomSignal(
   return {
     changed: result.domChanged,
     summary: result.summary,
-    // The whole point: pixels differ, DOM does not → likely render noise.
+    // Provisional: pixels differ, DOM does not. compareAll() clears this on
+    // a style mismatch; with styleCheck 'unavailable' a stylesheet-only
+    // change is not ruled out, so on its own this is not "likely noise".
     noiseHint: !result.domChanged,
   };
 }
@@ -343,6 +479,16 @@ interface CompareMaskContext {
   regionOptions?: RegionOptions;
 }
 
+/**
+ * The decoded images of a comparison, kept for the thumbnail: each capture
+ * at its own size, and the diff on the canvas (max width × max height).
+ */
+interface ComparedPixels {
+  baseline: RgbaImage;
+  current: RgbaImage;
+  diff: RgbaImage;
+}
+
 function compareBuffers(
   baselineBuffer: Buffer,
   candidateBuffer: Buffer,
@@ -350,7 +496,7 @@ function compareBuffers(
   snapshotImagesDir: string,
   threshold: number,
   maskContext: CompareMaskContext = { configMasks: [], callMasks: [] },
-): SnapshotResult {
+): { result: SnapshotResult; pixels?: ComparedPixels } {
   // Quick byte-level comparison — identical files need no decoding
   if (baselineBuffer.equals(candidateBuffer)) {
     const result: SnapshotResult = {
@@ -378,7 +524,7 @@ function compareBuffers(
         if (warnings.length > 0) result.maskWarnings = warnings;
       }
     }
-    return result;
+    return { result };
   }
 
   try {
@@ -386,20 +532,29 @@ function compareBuffers(
     const baseline = decodePng(baselineBuffer);
     const candidate = decodePng(candidateBuffer);
 
-    // Use baseline dimensions for the diff canvas; pad/crop candidate if needed
-    const width = baseline.width;
-    const height = baseline.height;
-    const expectedLen = width * height * 4;
+    // The diff canvas is the baseline's size or, when the dimensions differ,
+    // max width × max height: the engine pads the smaller capture and counts
+    // every padded pixel as changed. (Sizing the canvas to the baseline and
+    // truncating the candidate passed a page that grew at 0%, and a width
+    // change misaligned every row.)
+    const sizeMismatch =
+      baseline.width !== candidate.width || baseline.height !== candidate.height
+        ? {
+            baseline: { width: baseline.width, height: baseline.height },
+            candidate: { width: candidate.width, height: candidate.height },
+          }
+        : undefined;
+    const width = Math.max(baseline.width, candidate.width);
+    const height = Math.max(baseline.height, candidate.height);
 
-    const baseline8 = new Uint8ClampedArray(expectedLen);
-    baseline8.set(new Uint8ClampedArray(baseline.data.buffer, baseline.data.byteOffset,
-      Math.min(baseline.data.length, expectedLen)));
+    // Copies, not views: pngjs may hand back a slice of a shared pool at an
+    // unaligned offset, and the engine reads the pixels as Uint32.
+    const baseline8 = new Uint8ClampedArray(baseline.data.length);
+    baseline8.set(baseline.data);
+    const candidate8 = new Uint8ClampedArray(candidate.data.length);
+    candidate8.set(candidate.data);
 
-    const candidate8 = new Uint8ClampedArray(expectedLen);
-    candidate8.set(new Uint8ClampedArray(candidate.data.buffer, candidate.data.byteOffset,
-      Math.min(candidate.data.length, expectedLen)));
-
-    const diffOutput = new Uint8ClampedArray(expectedLen);
+    const diffOutput = new Uint8ClampedArray(width * height * 4);
 
     // Resolve masks against this image's dimensions. Config and per-call
     // specs are resolved separately so the audit trail records the origin.
@@ -410,11 +565,12 @@ function compareBuffers(
     const maskRects = [...fromConfig.rects, ...fromCall.rects];
     const maskWarnings = [...fromConfig.warnings, ...fromCall.warnings];
 
-    const diffResult = diffEngine(baseline8, candidate8, diffOutput, width, height, {
+    const diffResult = diffEngine(baseline8, candidate8, diffOutput, baseline.width, baseline.height, {
       threshold,
       masks: maskRects,
       detectRegions: true,
       regionOptions: maskContext.regionOptions,
+      ...(sizeMismatch ? { handleSizeMismatch: 'pad' as const, dimensions: sizeMismatch } : {}),
     });
 
     // Encode the diff RGBA back to a valid PNG and write it
@@ -436,21 +592,24 @@ function compareBuffers(
       currentPath: `images/${name}/current.png`,
       diffPath: `images/${name}/diff.png`,
     };
+    if (sizeMismatch) result.sizeMismatch = sizeMismatch;
     if (diffResult.regions) result.regions = diffResult.regions;
     if (maskRects.length > 0) result.masks = maskRects;
     if (maskWarnings.length > 0) result.maskWarnings = maskWarnings;
-    return result;
+    return { result, pixels: { baseline, current: candidate, diff: { data: diffOutput, width, height } } };
   } catch (_err) {
     // PNG decode failed (corrupt file, unexpected format) — report as changed
     // without a diff image so the user can investigate manually
     return {
-      name,
-      status: 'changed',
-      diffPercent: 100,
-      diffCount: 0,
-      totalPixels: 0,
-      baselinePath: `images/${name}/baseline.png`,
-      currentPath: `images/${name}/current.png`,
+      result: {
+        name,
+        status: 'changed',
+        diffPercent: 100,
+        diffCount: 0,
+        totalPixels: 0,
+        baselinePath: `images/${name}/baseline.png`,
+        currentPath: `images/${name}/current.png`,
+      },
     };
   }
 }

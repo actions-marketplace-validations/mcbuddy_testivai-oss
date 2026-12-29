@@ -1,5 +1,136 @@
 # Changelog
 
+## 0.6.0
+
+### Minor Changes
+
+- 6b61047: Capture health. Each capture of a web page now records what failed to load (web fonts, stylesheets, images, requests that answered 400 or more) as `health` in the capture's `metadata.json`, as the Playwright adapter does. The shared probe (`HEALTH_PROBE_EXPRESSION`) reads it right after the screenshot, before the capture style comes off. Approving a capture freezes it into the baseline.
+
+  What changes in the report: a web font or a stylesheet that failed to load makes the snapshot an **unhealthy capture**. It is `changed` and never likely render noise. Until now, a page whose web font answered 404 could auto-pass as render noise with `noiseAutoPass` on: the DOM and the declared styles are the same, and only the glyphs differ. A probe that fails or answers something malformed records nothing, so the capture reads "not checked", never healthy. A native app screen (WebdriverIO with Appium) has no page, so it is never probed.
+
+  `witness()` in both adapters was split into helpers first, with the same calls in the same order; the only call added is the probe.
+
+### Patch Changes
+
+- Updated dependencies [49c58b7]
+  - @testivai/witness@2.7.3
+
+## 0.5.3
+
+### Patch Changes
+
+- Updated dependencies [b9e4795]
+- Updated dependencies [74c5082]
+  - @testivai/witness@2.7.2
+
+## 0.5.2
+
+### Patch Changes
+
+- Updated dependencies [0f3ae5c]
+  - @testivai/witness@2.7.1
+
+## 0.5.1
+
+### Patch Changes
+
+- Updated dependencies [1a3692c]
+  - @testivai/witness@2.7.0
+
+## 0.5.0
+
+### Minor Changes
+
+- 117bac5: New opt-in config `elementIdAttributes` (for example `["data-testid"]`) anchors element-map paths on attributes your tests already set. An element's path starts at its nearest ancestor-or-self carrying one of them with a non-empty value no other element in the page shares: `div[data-testid="board"] > div.css-146c3p1` instead of a `body > div > div.css-g5y9jx > div.css-g5y9jx:nth-of-type(2) > …` chain. Content inserted above an anchored element no longer renumbers its path, so an element that only moved reads as a shift (with the page shift detected) instead of a change, and the style check pairs the same elements. The list order is the precedence; a duplicated value is skipped and the path continues upward, so paths stay unique; values are escaped as CSS strings (`>` included), so each anchored path is a working selector. Unset, nothing changes: the attributes are never read and `elements.json`, the style digests, `results.json` and the report are byte-identical. The Playwright, Selenium and WebdriverIO adapters read it from `.testivai/config.json` and record it in the capture's `metadata.json` (only when set); approving freezes it into the baseline, and styles are compared only when both sides used the same setting (`dom.styleCheck: "unavailable"` until baselines are re-approved after a change), so paths built two ways never produce a style verdict on part of the page. `@testivai/witness` exports `normalizeElementIdAttributes`; `buildElementMapExpression` takes the list as a third argument.
+- f3e3fc7: Native app screens (experimental): `@testivai/witness-webdriverio` captures native Android and iOS app screens in an Appium session. In a session on Android or iOS that names no browser and is in the `NATIVE_APP` context (or, when the context cannot be read, was started with `app`, `appPackage` or `bundleId`), `witness()` runs no page script: a native screen has no page, Appium rejects them there and WebdriverIO resends each failed one three times (~1.5 s each, ~8 s per capture on an Android 14 emulator). The capture is the whole screen, pixel diff only. The status bar is masked per capture (`masks: [{ "top": <px> }]` in the capture's `metadata.json`): on Android to the bottom of the bar's frame in the window manager at capture time (`mobile: getSystemBars`), so a rotation is followed; UiAutomator2's own reading (`mobile: viewportRect`, the session capabilities) is taken once at the session start and came back 63 px for a 136 px bar in one emulator run, so it is only the fallback. On iOS it comes from `mobile: viewportRect`. The environment block comes from the capabilities, with `browser.name: "native-app"`, capture method `screen:appium` and a new `device` section (platform, OS version, model, the requested device name, the Appium driver, screen size, density). The snapshot is keyed `<name>__<platform>-<device>-<osMajor>` (`login__android-pixel_7-15`) unless the call gives a `variant`. New options `native` (`true` forces native mode, `false` keeps the web path) and `maskStatusBar` (default `true`); `WitnessBrowser` gains the optional `getContext()`. A hybrid app in a web view, and every browser session, keep the web path, and a browser session makes no extra call. Verified on an Android 14 emulator in CI; iOS is not verified.
+
+  `@testivai/witness`: results.json schema 2.9.0 (additive) adds the `device` section of a snapshot's environment blocks and capture method `screen:appium`. The device's platform, OS version, model, screen and density can change rendering; the device name and the Appium driver are context, and so is `os` (the machine running the tests) when both sides are native app captures. The report words device changes ("device sdk_gphone64_x86_64 → Pixel 7, device OS 14 → 15") and the capture method ("full screen (Appium)"). New exports: `appiumEnvironment`, `isNativeAppCapabilities`, `mobilePlatform`, `namesBrowser`, `nativeAppDevice`, `nativeAppVariant`, `statusBarFromCapabilities`, `statusBarFromSystemBars`, `statusBarFromViewportRect`, `CAPTURE_METHODS.APPIUM_SCREEN` and the `DeviceEnvironment` type. Guide: docs/guides/native-mobile.md.
+
+- 8462b36: Hybrid app web views (experimental): new `witness()` option `context` captures in another Appium context for one call and switches back afterwards, also when the capture fails. `context: 'webview'` is the app's web view (the `WEBVIEW_<appPackage>` context on Android, else the first `WEBVIEW_…` context, as iOS numbers them); any other value is an exact context name (`'WEBVIEW_com.example.app'`, `'NATIVE_APP'`). A hybrid app driven in the native context gets its web view captured as a page, with every layer (DOM diff, style check, attribution, shift detection), instead of a native capture; `context: 'NATIVE_APP'` from a web view is a native capture. A session with no web view, or without the name asked for, fails with the contexts it has and what the app's build needs (WebView debugging enabled). `WitnessBrowser` gains the optional `getContexts()` and `switchContext()`.
+
+### Patch Changes
+
+- Updated dependencies [1ac04ef]
+- Updated dependencies [117bac5]
+- Updated dependencies [f3e3fc7]
+- Updated dependencies [9eaa9f4]
+- Updated dependencies [a3278e1]
+- Updated dependencies [62964eb]
+- Updated dependencies [c53604c]
+  - @testivai/witness@2.6.0
+
+## 0.4.6
+
+### Patch Changes
+
+- cd9ffe7: Capture provenance: every capture now records where it came from, and the report says when a diff is the machine changing rather than the page. The Playwright, WebdriverIO and Selenium (JS) adapters and `testivai witness <url>` write an `environment` block into the capture's `metadata.json`: the OS (and the Linux distro), the browser and its version (and the WebDriver binary), the test framework, the adapter and how it took the screenshot (`full-page:cdp`, `full-page:playwright`, `full-page:stitched`, `viewport:webdriver`), what the page was rendered with (viewport, device scale, color scheme, reduced motion, locale, time zone, measured in the page), the CI provider and runner image, a container, and `TESTIVAI_ENV_LABEL`. Approving a capture freezes its block into the baseline's `metadata.json` (and drops a stale one). The compare reads both blocks: results.json schema 2.5.0 (additive) adds `snapshots[].environment` (`delta`, `renderingDelta`, both blocks when they differ) and a run-level `environment` (the fields every capture of the run agrees on). Framework, adapter and driver versions, the CI runner image, the project and the Linux kernel are context; the rest can change rendering. A diff whose DOM is identical, whose computed styles match and whose rendering environment changed is now **rendering drift** in the HTML report, `@testivai/mcp` (`get_visual_results` verdicts, its grouping and a new opening line when several snapshots share one change; `explain_snapshot`'s new `layers.environment`; the `triage-visual-diff` rubric) and the GitHub Action comment, never "likely render noise"; a size change from another capture method says so instead of "page grew". New config `environmentPolicy`: `"warn"` (default) never changes a status; `"separate"` keys snapshots `<name>__<browser>__<platform>` (never by version) and reports missing only the baselines of an environment the run captured; `"strict"` makes a rendering change of environment `changed` whatever its pixels say. New `testivai env` prints this machine's part of the block (`--fonts` adds a fingerprint of the installed fonts, `--json` for machines). `@testivai/witness` exports the collectors (`collectHostEnvironment`, `RENDER_PROBE_EXPRESSION`, `browserFromCapabilities`, `webDriverEnvironment`, `applyEnvironmentPolicyToName`, …) and `@testivai/witness/report` the readings (`diffEnvironments`, `isRenderingDrift`, `environmentChangeGroups`, `environmentChangeLine`, …). `BaselineStore` gains `writeTempMetadata` and `readTempMetadata`. The WebdriverIO and Selenium `WitnessBrowser` / `WitnessDriver` types gain the optional `capabilities` / `getCapabilities()` they read the browser from. The Python, Ruby and Java adapters do not record the block yet; their captures compare exactly as before.
+- Updated dependencies [cd9ffe7]
+- Updated dependencies [c05d870]
+  - @testivai/witness@2.5.0
+
+## 0.4.5
+
+### Patch Changes
+
+- Updated dependencies [ebaf705]
+  - @testivai/witness@2.4.0
+
+## 0.4.4
+
+### Patch Changes
+
+- Updated dependencies [0ec2cf8]
+  - @testivai/witness@2.3.1
+
+## 0.4.3
+
+### Patch Changes
+
+- Updated dependencies [f538f0c]
+  - @testivai/witness@2.3.0
+
+## 0.4.2
+
+### Patch Changes
+
+- Updated dependencies [18ef81d]
+  - @testivai/witness@2.2.1
+
+## 0.4.1
+
+### Patch Changes
+
+- Updated dependencies [23c126e]
+- Updated dependencies [b3fb0e6]
+- Updated dependencies [34d7304]
+  - @testivai/witness@2.2.0
+
+## 0.4.0
+
+### Minor Changes
+
+- c0097db: The WebdriverIO adapter now captures the element map (each element's box and a digest of its computed styles) and writes `elements.json`, like the Playwright and Selenium adapters. The style check now works for WebdriverIO: a stylesheet-only change with an identical DOM is reported as a real style-only change instead of likely render noise. Region attribution and page-shift detection also work. WebDriver screenshots are viewport-sized, so the map keeps only the elements inside the captured viewport, in screenshot coordinates. New options: `skipElementMap` and `maxElements`. Capture is best-effort, like the DOM: if it fails, the pixel diff still runs.
+
+### Patch Changes
+
+- Updated dependencies [10dc7d3]
+  - @testivai/witness@2.1.1
+
+## 0.3.3
+
+### Patch Changes
+
+- Updated dependencies [b2892e5]
+- Updated dependencies [b380f3c]
+  - @testivai/witness@2.1.0
+
+## 0.3.2
+
+### Patch Changes
+
+- Updated dependencies [fcd39f8]
+  - @testivai/witness@2.0.2
+
 ## 0.3.1
 
 ### Patch Changes

@@ -8,6 +8,19 @@ import { loadConfig, mergeTestConfig } from './config/loader';
 import { collectIgnoreSelectors, collectIgnoreRules, buildIgnoreSelectorsCSS } from './config/ignore-selectors';
 import { buildElementMapExpression } from './capture/element-map';
 import { STABILIZE_CSS, resolveStabilize, waitForFonts, waitForSettled, stopSettleObserver } from './config/stabilize';
+import {
+  applyEnvironmentPolicyToName,
+  BaselineStore,
+  CAPTURE_METHODS,
+  loadLocalConfig,
+  normalizeElementIdAttributes,
+  parseRenderProbe,
+  RENDER_PROBE_EXPRESSION,
+} from '@testivai/witness';
+import { playwrightBrowserName, playwrightEnvironment } from './capture/environment';
+import { probeCaptureHealth, recordCaptureHealth } from './capture/health';
+import { captureFullPageScreenshot } from './capture/full-page';
+import { readEmulation, restoreEmulation, withCapturedScale } from './capture/emulation';
 
 /**
  * Generates a safe filename from a URL.
@@ -81,7 +94,23 @@ export async function snapshot(
   const outputDir = path.join(process.cwd(), '.testivai', 'temp');
   await fs.ensureDir(outputDir);
 
-  const snapshotName = effectiveSnapshotName(name || getSnapshotNameFromUrl(page.url()), testInfo);
+  // What the page is rendered with, measured before anything is injected:
+  // recorded as capture provenance, and its user agent names the engine for
+  // environmentPolicy "separate" when the project does not.
+  const renderProbe: unknown = await page.evaluate(RENDER_PROBE_EXPRESSION).catch(() => null);
+  // The device emulation before the capture, which the CDP capture drops
+  // (capture/emulation.ts); restored once everything is measured.
+  const emulationBefore = await readEmulation(page);
+  const localConfig = loadLocalConfig(process.cwd());
+  const environmentPolicy = localConfig.environmentPolicy;
+  const snapshotName = applyEnvironmentPolicyToName(
+    effectiveSnapshotName(name || getSnapshotNameFromUrl(page.url()), testInfo),
+    { browser: { name: playwrightBrowserName(testInfo ?? {}, parseRenderProbe(renderProbe)?.userAgent) }, os: { platform: process.platform } },
+    environmentPolicy,
+  );
+  // Which path took the screenshot (set below): part of the provenance, since
+  // another method changes the image and often its size.
+  let captureMethod: string = CAPTURE_METHODS.CDP_FULL_PAGE;
   const timestamp = Date.now();
   const safeName = snapshotName.replace(/[^a-z0-9]/gi, '_').toLowerCase();
   const baseFilename = `${timestamp}_${safeName}`;
@@ -209,8 +238,10 @@ export async function snapshot(
   
   // If only one capture needed, just take a regular screenshot
   if (numCaptures <= 1) {
+    captureMethod = CAPTURE_METHODS.PLAYWRIGHT_FULL_PAGE;
     await page.screenshot({ path: screenshotPath, fullPage: true });
   } else {
+    captureMethod = CAPTURE_METHODS.STITCHED_FULL_PAGE;
     // Scroll-and-stitch approach
     const screenshots: Buffer[] = [];
     
@@ -287,6 +318,11 @@ export async function snapshot(
       await page.evaluate(`window.scrollTo(0, ${scrollableInfo.scrollTop})`);
     }
   }
+  } else if (!hasCdp(page)) {
+    // WebKit and Firefox have no CDP: Playwright's own full-page screenshot
+    // is the capture there, not a fallback from a failure.
+    captureMethod = CAPTURE_METHODS.PLAYWRIGHT_FULL_PAGE;
+    await page.screenshot({ path: screenshotPath, fullPage: true });
   } else {
     // Use browser capture approach (default)
     if (process.env.TESTIVAI_DEBUG === 'true') {
@@ -320,37 +356,16 @@ export async function snapshot(
       // Wait a bit for styles to apply
       await page.waitForTimeout(100);
       
-      // Get layout metrics to determine full page size
-      const layoutMetrics = await client.send('Page.getLayoutMetrics');
-      
-      // Calculate full page dimensions
-      const pageWidth = Math.ceil(layoutMetrics.contentSize.width);
-      const pageHeight = Math.ceil(layoutMetrics.contentSize.height);
-      
-      if (process.env.TESTIVAI_DEBUG === 'true') {
-        console.log('[TestivAI] Browser layout metrics:', {
-          pageWidth,
-          pageHeight,
-          viewportWidth: layoutMetrics.layoutViewport.clientWidth,
-          viewportHeight: layoutMetrics.layoutViewport.clientHeight
-        });
-      }
-      
-      // Capture screenshot with captureBeyondViewport: true
-      const screenshot = await client.send('Page.captureScreenshot', {
-        format: 'png',
-        captureBeyondViewport: true,
-        clip: {
-          x: 0,
-          y: 0,
-          width: pageWidth,
-          height: pageHeight,
-          scale: 1
-        }
-      });
-      
+      // Wait for a fresh frame, measure, and capture beyond the viewport until
+      // two captures in a row match: Chrome can return a frame painted for the
+      // wrong viewport while it sets up the capture (capture/full-page.ts).
+      const captureLog = process.env.TESTIVAI_DEBUG === 'true'
+        ? (message: string) => console.log(`[TestivAI] Full-page capture: ${message}`)
+        : undefined;
+      const png = await captureFullPageScreenshot(page, client, captureLog);
+
       // Save the screenshot
-      await fs.writeFile(screenshotPath, Buffer.from(screenshot.data, 'base64'));
+      await fs.writeFile(screenshotPath, png);
       
       // Remove the temporary style tag
       await page.evaluate(`
@@ -365,11 +380,29 @@ export async function snapshot(
       await client.detach();
       
     } catch (error: any) {
-      console.error('[TestivAI] Browser screenshot failed:', error.message);
+      // An engine we could not name (a persistent context has no browser())
+      // answers that CDP is Chromium-only: the expected path, not a failure.
+      if (!/only available in Chromium/i.test(String(error?.message))) {
+        console.error('[TestivAI] Browser screenshot failed:', error.message);
+      }
       // Fallback to regular screenshot
+      captureMethod = CAPTURE_METHODS.PLAYWRIGHT_FULL_PAGE;
       await page.screenshot({ path: screenshotPath, fullPage: true });
     }
   }
+
+  // Capture health: what failed to load (web fonts, stylesheets, images,
+  // requests that answered 400+), read right after the screenshot (every
+  // capture path above ends here) so it sees what loaded, and before the
+  // ignoreSelectors and stabilize styles come off: removing them shows
+  // elements that were hidden in the capture, and a web font only they use
+  // starts loading then, for glyphs that were never in the image. A font that
+  // fell back leaves the DOM and the declared styles the same, so only this
+  // tells an unhealthy capture from render noise. Recorded with the metadata.
+  const captureHealth = await probeCaptureHealth(page as unknown as { evaluate(expression: string): Promise<unknown> });
+  // The pixel ratio the image was rendered at (1 after a CDP capture,
+  // whatever the profile says): recorded with the capture's provenance.
+  const emulationAtCapture = await readEmulation(page);
 
   // Restore any elements hidden for ignoreSelectors
   if (ignoreStyleEl) {
@@ -483,22 +516,71 @@ export async function snapshot(
       // metadata is an enhancement; the screenshot path never depends on it
     }
 
+    // Capture provenance: the environment this capture was taken in, merged
+    // into metadata.json (approving freezes it into the baseline). Best-effort
+    // like the rest: the screenshot path never depends on it.
+    try {
+      let browserVersion: string | null = null;
+      try {
+        browserVersion = page.context().browser()?.version() ?? null;
+      } catch {
+        // a persistent context has no browser(): the probe's user agent is the fallback
+      }
+      const environment = playwrightEnvironment({
+        testInfo: testInfo ?? {},
+        browserVersion,
+        probe: withCapturedScale(renderProbe, emulationAtCapture),
+        captureMethod,
+      });
+      new BaselineStore(process.cwd()).writeTempMetadata(snapshotName, { name: snapshotName, environment });
+    } catch {
+      // no environment only means the compare cannot tell drift from noise for this capture
+    }
+
+    // Capture health, probed right after the screenshot (above).
+    recordCaptureHealth(new BaselineStore(process.cwd()), snapshotName, captureHealth);
+
     // Element map: layout + computed-style digest for every visible
     // element, powering attribution ("WHICH element changed"), exact
     // shift classification, and the style fingerprint on the compare
     // side. Best-effort — the screenshot path never depends on it.
     try {
       const mapIgnores = collectIgnoreSelectors(process.cwd(), projectConfig, effectiveConfig);
-      const elementMap = await page.evaluate(buildElementMapExpression(undefined, mapIgnores));
+      // Opt-in: paths anchored on attributes such as data-testid. Recorded
+      // with the capture only when set, so the compare can tell paths built
+      // another way; unset, nothing written changes.
+      const idAttributes = normalizeElementIdAttributes(localConfig.elementIdAttributes);
+      const elementMap = await page.evaluate(buildElementMapExpression(undefined, mapIgnores, idAttributes));
       if (Array.isArray(elementMap) && elementMap.length > 0) {
         await fs.writeJson(path.join(localSnapshotDir, 'elements.json'), elementMap);
+        if (idAttributes.length > 0) {
+          new BaselineStore(process.cwd()).writeTempMetadata(snapshotName, { elementIdAttributes: idAttributes });
+        }
       }
     } catch {
       // missing elements.json only disables attribution for this capture
     }
   }
+
+  // Last, after everything measured in the page at the capture's scale:
+  // put back the device emulation the CDP capture dropped.
+  await restoreEmulation(page, emulationBefore);
 }
 
+
+/**
+ * Whether the page's engine can have a CDP session. False only when the
+ * browser names an engine other than Chromium; unknown (no browser(), as in a
+ * persistent context) is tried, and its answer handled where it fails.
+ */
+function hasCdp(page: Page): boolean {
+  try {
+    const name = page.context().browser()?.browserType().name();
+    return name === undefined || name === 'chromium';
+  } catch {
+    return true;
+  }
+}
 
 /**
  * Read the global `mask` list from .testivai/config.json (selector strings

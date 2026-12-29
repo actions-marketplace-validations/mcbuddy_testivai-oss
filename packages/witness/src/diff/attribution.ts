@@ -29,6 +29,12 @@ export interface ElementMapEntry {
   height: number;
   /** Digest of a normalized computed-style subset (adapter-generated). */
   styleHash: string;
+  /**
+   * The same digest with each `auto` margin recorded as `auto` rather than
+   * its used px value (element-map.ts). Only on elements with an auto margin,
+   * from a collector and browser that record it.
+   */
+  autoMarginStyleHash?: string;
 }
 
 export interface RegionElement {
@@ -55,30 +61,29 @@ export interface PageShift {
   count: number;
 }
 
+/** An entry with a string path and a numeric rect (styleHash is optional). */
+function hasPathAndRect(item: unknown): item is ElementMapEntry {
+  if (!item || typeof item !== 'object') return false;
+  const e = item as Record<string, unknown>;
+  return typeof e.path === 'string' && ['x', 'y', 'width', 'height'].every((k) => typeof e[k] === 'number');
+}
+
 /** Parse an element map, dropping malformed entries. Never throws. */
 export function parseElementMap(raw: unknown): ElementMapEntry[] {
   if (!Array.isArray(raw)) return [];
   const out: ElementMapEntry[] = [];
   for (const item of raw) {
-    if (
-      item &&
-      typeof item === 'object' &&
-      typeof (item as ElementMapEntry).path === 'string' &&
-      typeof (item as ElementMapEntry).x === 'number' &&
-      typeof (item as ElementMapEntry).y === 'number' &&
-      typeof (item as ElementMapEntry).width === 'number' &&
-      typeof (item as ElementMapEntry).height === 'number'
-    ) {
-      const e = item as ElementMapEntry;
-      out.push({
-        path: e.path,
-        x: e.x,
-        y: e.y,
-        width: e.width,
-        height: e.height,
-        styleHash: typeof e.styleHash === 'string' ? e.styleHash : '',
-      });
-    }
+    if (!hasPathAndRect(item)) continue;
+    const entry: ElementMapEntry = {
+      path: item.path,
+      x: item.x,
+      y: item.y,
+      width: item.width,
+      height: item.height,
+      styleHash: typeof item.styleHash === 'string' ? item.styleHash : '',
+    };
+    if (typeof item.autoMarginStyleHash === 'string' && item.autoMarginStyleHash !== '') entry.autoMarginStyleHash = item.autoMarginStyleHash;
+    out.push(entry);
   }
   return out;
 }
@@ -112,6 +117,14 @@ function bbox(a: Rect, b: Rect): Rect {
   };
 }
 
+/**
+ * Confirms that a pair the maps call a pure move is the same content, moved
+ * (report/shift-check.ts checks the pixels). Paths renumbered by inserted
+ * content can pair an element with a look-alike neighbour: same size and
+ * styles, different content. Without a check the maps' claim stands.
+ */
+export type ShiftCheck = (baseline: Rect, candidate: Rect) => boolean;
+
 const MATCH_COVERAGE = 0.5;
 const MAX_ELEMENTS_PER_REGION = 3;
 
@@ -127,6 +140,7 @@ export function attributeRegions(
   regions: DiffRegion[],
   baselineMap: ElementMapEntry[],
   candidateMap: ElementMapEntry[],
+  confirmShift?: ShiftCheck,
 ): AttributedRegion[] {
   if (baselineMap.length === 0 || candidateMap.length === 0) {
     return regions as AttributedRegion[];
@@ -159,7 +173,8 @@ export function attributeRegions(
         b.width === m.el.width &&
         b.height === m.el.height &&
         b.styleHash === m.el.styleHash &&
-        (b.x !== m.el.x || b.y !== m.el.y)
+        (b.x !== m.el.x || b.y !== m.el.y) &&
+        (!confirmShift || confirmShift(b, m.el))
       ) {
         return { role: 'shifted', dx: m.el.x - b.x, dy: m.el.y - b.y };
       }
@@ -191,8 +206,33 @@ export interface StyleComparison {
  *
  * Only paths present on BOTH sides are compared — structural additions
  * and removals are the DOM diff's job, not the style fingerprint's.
- * Either side missing a map → 'unavailable' (the noise hint falls back
- * to its legacy DOM-only behavior, visibly labeled).
+ * Either side missing a map → 'unavailable': the noise hint stays
+ * DOM-only, so a stylesheet-only change is not ruled out. The report labels
+ * it "styles not compared" (never "likely render noise") and noiseAutoPass
+ * does not pass it.
+ *
+ * A digest is only meaningful when BOTH sides actually carry one.
+ * `parseElementMap` deliberately tolerates an absent `styleHash` (it
+ * defaults to ''), because the Extension API asks adapters for bounds and
+ * a path — not styles — so a map with no digests is a supported input, and
+ * so is a hierarchy-derived map that has no computed styles to digest at all.
+ * Comparing those empty strings would be a claim about evidence that was
+ * never collected, in both directions:
+ *
+ *   - neither side has digests → every pair is ''==='' → a false 'match',
+ *     which the report renders as "computed styles are identical";
+ *   - one side has them and the other does not → every pair differs → a
+ *     false 'mismatch' naming every shared element as style-changed.
+ *
+ * So pairs are only compared when both digests are non-empty, and a run
+ * with no comparable pair is 'unavailable' rather than either verdict.
+ *
+ * When both sides of a pair carry `autoMarginStyleHash` (an element with an
+ * `auto` margin, captured by a collector that records it), that is the
+ * digest compared: an auto margin's used px value is the free space it
+ * absorbs, which moves with any sibling's width, drifted text included. When
+ * only one side carries it (a baseline captured before, or a browser without
+ * CSS Typed OM), `styleHash` is compared, as before.
  */
 export function compareStyleHashes(
   baselineMap: ElementMapEntry[],
@@ -201,13 +241,33 @@ export function compareStyleHashes(
   if (baselineMap.length === 0 || candidateMap.length === 0) {
     return { status: 'unavailable', changed: [] };
   }
-  const baselineByPath = new Map(baselineMap.map((e) => [e.path, e.styleHash]));
+  const baselineByPath = new Map(baselineMap.map((e) => [e.path, e]));
   const changed: string[] = [];
+  let comparable = 0;
   for (const el of candidateMap) {
-    const b = baselineByPath.get(el.path);
-    if (b !== undefined && b !== el.styleHash) changed.push(el.path);
+    const verdict = compareDigests(baselineByPath.get(el.path), el);
+    if (verdict === null) continue;
+    comparable++;
+    if (verdict === 'changed') changed.push(el.path);
   }
+  if (comparable === 0) return { status: 'unavailable', changed: [] };
   return changed.length > 0 ? { status: 'mismatch', changed } : { status: 'match', changed: [] };
+}
+
+/**
+ * One path's two digests: the auto-margin digests when both sides carry
+ * one, else styleHash. Null when they cannot be compared (the path is on the
+ * candidate side only, or a digest is absent: missing evidence, not a
+ * difference).
+ */
+function compareDigests(baseline: ElementMapEntry | undefined, candidate: ElementMapEntry): 'same' | 'changed' | null {
+  if (baseline === undefined) return null;
+  const [b, c] =
+    baseline.autoMarginStyleHash && candidate.autoMarginStyleHash
+      ? [baseline.autoMarginStyleHash, candidate.autoMarginStyleHash]
+      : [baseline.styleHash, candidate.styleHash];
+  if (b === '' || c === '') return null;
+  return b === c ? 'same' : 'changed';
 }
 
 /**
@@ -221,6 +281,7 @@ export function detectPageShift(
   baselineMap: ElementMapEntry[],
   candidateMap: ElementMapEntry[],
   minElements = 3,
+  confirmShift?: ShiftCheck,
 ): PageShift | null {
   if (baselineMap.length === 0 || candidateMap.length === 0) return null;
   const baselineByPath = new Map(baselineMap.map((e) => [e.path, e]));
@@ -233,7 +294,7 @@ export function detectPageShift(
     }
     const dx = el.x - b.x;
     const dy = el.y - b.y;
-    if (dx === 0 && dy !== 0) moved.push({ dy, baselineY: b.y });
+    if (dx === 0 && dy !== 0 && (!confirmShift || confirmShift(b, el))) moved.push({ dy, baselineY: b.y });
   }
   if (moved.length < minElements) return null;
 

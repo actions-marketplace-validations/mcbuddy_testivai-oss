@@ -1,5 +1,133 @@
 # Changelog
 
+## 2.1.4
+
+### Patch Changes
+
+- Updated dependencies [49c58b7]
+  - @testivai/witness@2.7.3
+
+## 2.1.3
+
+### Patch Changes
+
+- Updated dependencies [b9e4795]
+- Updated dependencies [74c5082]
+  - @testivai/witness@2.7.2
+
+## 2.1.2
+
+### Patch Changes
+
+- Updated dependencies [0f3ae5c]
+  - @testivai/witness@2.7.1
+
+## 2.1.1
+
+### Patch Changes
+
+- Updated dependencies [1a3692c]
+  - @testivai/witness@2.7.0
+
+## 2.1.0
+
+### Minor Changes
+
+- 117bac5: New opt-in config `elementIdAttributes` (for example `["data-testid"]`) anchors element-map paths on attributes your tests already set. An element's path starts at its nearest ancestor-or-self carrying one of them with a non-empty value no other element in the page shares: `div[data-testid="board"] > div.css-146c3p1` instead of a `body > div > div.css-g5y9jx > div.css-g5y9jx:nth-of-type(2) > …` chain. Content inserted above an anchored element no longer renumbers its path, so an element that only moved reads as a shift (with the page shift detected) instead of a change, and the style check pairs the same elements. The list order is the precedence; a duplicated value is skipped and the path continues upward, so paths stay unique; values are escaped as CSS strings (`>` included), so each anchored path is a working selector. Unset, nothing changes: the attributes are never read and `elements.json`, the style digests, `results.json` and the report are byte-identical. The Playwright, Selenium and WebdriverIO adapters read it from `.testivai/config.json` and record it in the capture's `metadata.json` (only when set); approving freezes it into the baseline, and styles are compared only when both sides used the same setting (`dom.styleCheck: "unavailable"` until baselines are re-approved after a change), so paths built two ways never produce a style verdict on part of the page. `@testivai/witness` exports `normalizeElementIdAttributes`; `buildElementMapExpression` takes the list as a third argument.
+- 62964eb: Four fixes found running React Native screens through react-native-web.
+
+  - **A claimed shift is checked against the pixels.** Element maps pair elements by path, and content inserted above an element renumbers its `:nth-of-type` path, which can pair it with a look-alike neighbour (same size and styles, different content). That read as a shift by a wrong distance (−16 px while the content moved +64 px) with a wrong `pageShift`. A pair now counts as a shift, in `regions` and in `pageShift`, only when the element's pixels match at its new position: at most 1% differ, at the diff's colour threshold, masks excluded, best of ±1 px. In real Chrome true shifts differed on 0.00% of their pixels (fractional moves included), look-alike neighbours on 4.8–6.7%. Shifts that were right before are unchanged; wrong ones now read as `change`, which also keeps `shiftTolerance` from passing them.
+  - **`<script>` attribute values are not a DOM change.** A script never renders, but a bundle renamed by content hash (Expo's `index-<hash>.js`), its `integrity` and a per-request `nonce` counted as attribute changes, so a stylesheet-only change did not read style-only. Their presence still counts, and so does a script added or removed. A snapshot whose only DOM difference was a script attribute now has `dom.changed: false`, so its noise hint follows the style check.
+  - **The Playwright adapter restores the device emulation its full-page capture drops.** The default capture's beyond-viewport screenshot, over the adapter's own CDP session, left the page without its emulation for the rest of the test (Pixel 7: `devicePixelRatio` 2.625 → 1, touch off). `witness()` now puts back the pixel ratio and touch emulation after everything it measures, and `metadata.json` records the pixel ratio the image was rendered at: 1 for a Chromium CDP capture, which used to record the profile's value. A baseline approved before this, on a Chromium profile with a `deviceScaleFactor` other than 1, reads as an environment change in `render.deviceScaleFactor` until it is re-approved: wording only by default, a status change with `environmentPolicy: "strict"`. The captured images do not change.
+  - **No "Browser screenshot failed" on WebKit and Firefox.** They are captured with Playwright's full-page screenshot directly; a CDP failure on Chromium is still reported.
+
+### Patch Changes
+
+- 1ac04ef: Capture health: an unhealthy capture is never "render noise". A web font that failed and fell back to a system font, or a stylesheet that answered 404, leaves the DOM identical and the computed styles matching (the style digest hashes the declared `font-family`, not the font that rendered), so its small, scattered diff read "likely render noise" and `noiseAutoPass` passed it. The Playwright JS/TS adapter and `testivai witness <url>` now record, after each screenshot, what failed to load as `health` in the capture's `metadata.json`: `document.fonts.status` and every font face that errored, `<link rel=stylesheet>` elements that did not load, broken `<img>`s, and requests that answered 400 or more (Resource Timing, Chromium 109+), each URL as host and path only, never the query string. The crawler also merges the failed requests it saw on the network (CDP), cross-origin ones included. Approving freezes the capture's health into the baseline's `metadata.json`. results.json schema 2.7.0 (additive) adds `snapshots[].captureHealth` (both blocks, `unhealthy`: `"candidate"` / `"baseline"` / `"both"` / `null`, and `reasons` and `warnings` in plain words), present when either side recorded health, new snapshots included. Web fonts still loading, a font face that failed, a failed stylesheet, or a failed stylesheet request make a capture unhealthy (a failed font request only with a font face that failed, since a face can load from its next `src`; a `fetch()`/XHR request or a `<link>` that no `<link rel=stylesheet>` names and that does not end in `.css` is never a stylesheet): `dom.noiseHint` is then false and no pass criterion (`noiseAutoPass`, `maxDiffPercent` / `maxDiffPixels`, `shiftTolerance`) applies while pixels differ; a zero-pixel diff still passes. The HTML report, `@testivai/mcp` (`get_visual_results` verdicts, `explain_snapshot`'s new `layers.health` and guidance, the `triage-visual-diff` rubric and the review prompt; unhealthy captures are never grouped) and the GitHub Action comment read **Unhealthy capture** with what failed, before any other reading (rendering drift too, when both are true), and call out an unhealthy baseline on every compare against it ("re-baseline from a healthy run"). Broken images, failed scripts and other requests are warnings only. `testivai approve` warns when the capture it promotes is unhealthy. `@testivai/witness` exports `HEALTH_PROBE_EXPRESSION`, `parseHealth`, `mergeResourceFailures` and the types, and `@testivai/witness/report` the readings (`assessHealth`, `snapshotCaptureHealth`, `captureHealthReading`, `isUnhealthyCapture`, `approveHealthWarning`). The WebdriverIO, Selenium, Python, Ruby and Java adapters do not record health yet: their captures read "not checked" and compare exactly as before.
+- 9eaa9f4: A failing test no longer leaves a pull request without a visual report. `testivai merge-captures` now writes `testivai-merge.json` beside the captures it merges in `.testivai/temp/` (the shard total, the shards seen and the shards missing; exported as `MERGE_RECORD` and the `MergeRecord` type), so a later step can tell a merge that lacks a shard from the whole suite. The `testivai/testivai-oss@v1` action uses it: when a run wrote no `results.json`, the action compares the captures in `.testivai/temp/` itself, but never one shard's slice or an incomplete merge. In capture-only mode, the Playwright reporter's hint now says to run the compare step with `if: ${{ !cancelled() }}` (and on a job that `needs` the shards, too), since a CI step runs only on success by default.
+- Updated dependencies [1ac04ef]
+- Updated dependencies [117bac5]
+- Updated dependencies [f3e3fc7]
+- Updated dependencies [9eaa9f4]
+- Updated dependencies [a3278e1]
+- Updated dependencies [62964eb]
+- Updated dependencies [c53604c]
+  - @testivai/witness@2.6.0
+
+## 2.0.10
+
+### Patch Changes
+
+- cd9ffe7: Capture provenance: every capture now records where it came from, and the report says when a diff is the machine changing rather than the page. The Playwright, WebdriverIO and Selenium (JS) adapters and `testivai witness <url>` write an `environment` block into the capture's `metadata.json`: the OS (and the Linux distro), the browser and its version (and the WebDriver binary), the test framework, the adapter and how it took the screenshot (`full-page:cdp`, `full-page:playwright`, `full-page:stitched`, `viewport:webdriver`), what the page was rendered with (viewport, device scale, color scheme, reduced motion, locale, time zone, measured in the page), the CI provider and runner image, a container, and `TESTIVAI_ENV_LABEL`. Approving a capture freezes its block into the baseline's `metadata.json` (and drops a stale one). The compare reads both blocks: results.json schema 2.5.0 (additive) adds `snapshots[].environment` (`delta`, `renderingDelta`, both blocks when they differ) and a run-level `environment` (the fields every capture of the run agrees on). Framework, adapter and driver versions, the CI runner image, the project and the Linux kernel are context; the rest can change rendering. A diff whose DOM is identical, whose computed styles match and whose rendering environment changed is now **rendering drift** in the HTML report, `@testivai/mcp` (`get_visual_results` verdicts, its grouping and a new opening line when several snapshots share one change; `explain_snapshot`'s new `layers.environment`; the `triage-visual-diff` rubric) and the GitHub Action comment, never "likely render noise"; a size change from another capture method says so instead of "page grew". New config `environmentPolicy`: `"warn"` (default) never changes a status; `"separate"` keys snapshots `<name>__<browser>__<platform>` (never by version) and reports missing only the baselines of an environment the run captured; `"strict"` makes a rendering change of environment `changed` whatever its pixels say. New `testivai env` prints this machine's part of the block (`--fonts` adds a fingerprint of the installed fonts, `--json` for machines). `@testivai/witness` exports the collectors (`collectHostEnvironment`, `RENDER_PROBE_EXPRESSION`, `browserFromCapabilities`, `webDriverEnvironment`, `applyEnvironmentPolicyToName`, …) and `@testivai/witness/report` the readings (`diffEnvironments`, `isRenderingDrift`, `environmentChangeGroups`, `environmentChangeLine`, …). `BaselineStore` gains `writeTempMetadata` and `readTempMetadata`. The WebdriverIO and Selenium `WitnessBrowser` / `WitnessDriver` types gain the optional `capabilities` / `getCapabilities()` they read the browser from. The Python, Ruby and Java adapters do not record the block yet; their captures compare exactly as before.
+- Updated dependencies [cd9ffe7]
+- Updated dependencies [c05d870]
+  - @testivai/witness@2.5.0
+
+## 2.0.9
+
+### Patch Changes
+
+- ebaf705: Full-page captures no longer report an unchanged page as changed now and then. Chrome can return a frame painted for the wrong viewport while it sets up a beyond-viewport capture, and the adapter kept whatever the single capture returned. On testivai-site's CI, the home page's em-sized text was drawn at its `@media (max-width: 480px)` size (body 17px instead of 18px) in some captures: every element's measured box and computed styles matched the baseline, the pixels were 4.13% different, and the same commit passed on a re-run.
+
+  The adapter now waits for a freshly rendered frame before measuring and capturing (retried once when none arrives within a second), then captures until two captures in a row are identical, up to four. This is the same guard `testivai witness <url>` has used since `@testivai/witness` 2.1.0 and 2.2.0, now shared from `@testivai/witness`. A stable page costs one extra screenshot; a page that never stops changing costs four and keeps the last. It runs on every capture, independent of `stabilize`. `TESTIVAI_DEBUG=true` logs when captures differed.
+
+  Baselines approved from a wrong frame may show as changed once after upgrading: compare the images, then approve the capture that matches the page.
+
+- Updated dependencies [ebaf705]
+  - @testivai/witness@2.4.0
+
+## 2.0.8
+
+### Patch Changes
+
+- Updated dependencies [0ec2cf8]
+  - @testivai/witness@2.3.1
+
+## 2.0.7
+
+### Patch Changes
+
+- Updated dependencies [f538f0c]
+  - @testivai/witness@2.3.0
+
+## 2.0.6
+
+### Patch Changes
+
+- Updated dependencies [18ef81d]
+  - @testivai/witness@2.2.1
+
+## 2.0.5
+
+### Patch Changes
+
+- Updated dependencies [23c126e]
+- Updated dependencies [b3fb0e6]
+- Updated dependencies [34d7304]
+  - @testivai/witness@2.2.0
+
+## 2.0.4
+
+### Patch Changes
+
+- Updated dependencies [10dc7d3]
+  - @testivai/witness@2.1.1
+
+## 2.0.3
+
+### Patch Changes
+
+- Updated dependencies [b2892e5]
+- Updated dependencies [b380f3c]
+  - @testivai/witness@2.1.0
+
+## 2.0.2
+
+### Patch Changes
+
+- Updated dependencies [fcd39f8]
+  - @testivai/witness@2.0.2
+
 ## 2.0.1
 
 ### Patch Changes

@@ -2,6 +2,8 @@
 
 Selenium ships no visual comparison of its own — see [what TestivAI adds over a hand-rolled screenshot diff](../vs-selenium-tooling.md).
 
+Which capture features each Selenium adapter has, next to the other adapters: [adapter parity](../adapter-parity.md).
+
 All three adapters — JavaScript, Python, and Java — capture the **element map**
 (selectors, bounding boxes, computed-style digests) using the same injected
 collector as the Playwright adapter, so region→selector attribution, the
@@ -50,6 +52,13 @@ await driver.quit();
 npx testivai report            # compare + render report (--fail-on-diff in CI)
 npx testivai approve --all     # promote captures to baselines
 ```
+
+Each capture's `metadata.json` records where it came from (`environment`:
+browser, OS, how the screenshot was taken) and, since 0.5.0, what failed to
+load (`health`: web fonts, stylesheets, images, requests that answered 400 or
+more), read in the page right after the screenshot. A web font or stylesheet
+that failed makes the report call the snapshot an **unhealthy capture**,
+never likely render noise.
 
 ## Python (pytest, unittest, anything)
 
@@ -107,7 +116,8 @@ framework you use, the other's dependency is never loaded.
   multi-browser runs keep separate baselines.
 - `stabilize` — animation freeze + caret hide + font wait (default on, the
   top flake killers).
-- `skipDom` — pixel diff only, no noise hint.
+- `skipDom` — no DOM snapshot: no DOM diff, noise hint or style check (the
+  element map still drives region attribution).
 
 ## C#, Ruby, and everything else
 
@@ -117,11 +127,13 @@ debug port), or write the two files of the
 [on-disk contract](../extension-api.md) directly:
 `.testivai/temp/<name>/screenshot.png` (+ optional `dom.html`), then shell
 out to `testivai report`. That contract is the entire adapter API — the
-Python adapter is ~200 lines if you want a template.
+Python adapter is ~200 lines if you want a template. Without the optional
+element map (`elements.json`), computed styles are not compared, so an
+identical-DOM diff reads *styles not compared* rather than likely noise.
 
 ## Working examples
 
-The [example repo](https://github.com/mcbuddy/testivai-example) is a
+The [example repo](https://github.com/testivai/testivai-example) is a
 complete, minimal consumer project — a static page, three `witness()` calls,
 the PR `/testivai approve` flow, and a
-[live report](https://www.budisugianto.com/testivai-example/) published from CI.
+[live report](https://testivai.github.io/testivai-example/demo/) published from CI.

@@ -13,6 +13,8 @@ import type { ReportData, ReportSummary, SnapshotResult} from './results';
 import { renderHtml } from './template';
 import { loadLocalConfig } from '../config/local-config';
 import { BaselineStore } from '../baselines/store';
+import { type CaptureEnvironment, parseEnvironmentVariant, readEnvironment } from '../capture/environment';
+import { commonEnvironment } from './environment';
 
 export interface GenerateReportOptions {
   projectRoot: string;
@@ -45,13 +47,34 @@ export interface GenerateReportOptions {
  * @returns The report data
  */
 /**
- * results.json schema version. 2.3.0 adds top-level `missingBaselines[]`
+ * results.json schema version. 2.9.0 adds native app captures (experimental):
+ * capture method `screen:appium` and the `device` section of a snapshot's
+ * `environment.baseline` / `environment.candidate` (platform, OS version,
+ * model, name, Appium driver, screen, density), with `browser.name:
+ * "native-app"`. 2.8.0 added `captureHealth.sameOnBothSides`:
+ * true when both sides are unhealthy with the same failures (a permanently
+ * broken asset), and the pass tolerances (maxDiffPercent, maxDiffPixels,
+ * shiftTolerance) then still apply; noise auto-pass never does. 2.7.0 added capture health: per-snapshot
+ * `captureHealth` (what failed to load in the baseline and the current
+ * capture, which side is unhealthy, and why in plain words), present when
+ * either side recorded `health` in its metadata.json. 2.6.0 added per-snapshot
+ * `thumbPath`: thumb.png, the changed area of the baseline, the current
+ * capture and the diff side by side (at most 800×400 px), for 'changed'
+ * snapshots. 2.5.0 added capture provenance: per-snapshot
+ * `environment` (what changed between the environment the baseline was
+ * captured in and the current capture's: `delta`, `renderingDelta`, both
+ * blocks when they differ, and `policy: "strict"` when that policy made the
+ * snapshot changed) and the run-level `environment` (the fields every capture
+ * of the run agrees on). 2.4.0 added per-snapshot `sizeMismatch`
+ * (the baseline's and the candidate's dimensions when they differ; the diff
+ * is then on a canvas of max width × max height with every padded pixel
+ * counted as changed). 2.3.0 added top-level `missingBaselines[]`
  * and `summary.missing` (baselines that received no capture this run — the
  * coverage-loss signal). 2.2.0 added per-snapshot `regions[]` (clustered
  * diff bounding boxes), `masks[]` (applied masks with their source — the
  * audit trail), and `maskWarnings[]`. All additive.
  */
-export const RESULTS_SCHEMA_VERSION = '2.3.0';
+export const RESULTS_SCHEMA_VERSION = '2.9.0';
 
 /**
  * Write results.json for an already-computed set of snapshot results.
@@ -100,6 +123,7 @@ export function generateReport(options: GenerateReportOptions): ReportData {
     mask: localConfig.mask,
     diffRegions: localConfig.diffRegions,
     volatileAttributes: localConfig.volatileAttributes,
+    environmentPolicy: localConfig.environmentPolicy,
   };
   const snapshots = compareAll(compareOptions);
 
@@ -107,12 +131,33 @@ export function generateReport(options: GenerateReportOptions): ReportData {
   // (a deleted/renamed test silently stops guarding its page). Reported
   // always; gated only via `--fail-on-missing` / config `failOnMissing`,
   // because filtered runs (`--grep`) legitimately skip most baselines.
+  // Under environmentPolicy "separate", a baseline keyed for another
+  // environment (another browser or platform) is not this run's to capture,
+  // so only baselines of an environment this run captured can be missing.
   const store = new BaselineStore(projectRoot);
-  const capturedNames = new Set(store.listTemp());
-  const missingBaselines = store.list().filter((n) => !capturedNames.has(n));
+  const capturedNames = store.listTemp();
+  const captured = new Set(capturedNames);
+  const variantKey = (v: { browser: string; platform: string }) => `${v.browser}__${v.platform}`;
+  const capturedVariants = new Set(
+    capturedNames.map(parseEnvironmentVariant).filter((v): v is NonNullable<typeof v> => v !== null).map(variantKey),
+  );
+  const missingBaselines = store.list().filter((n) => {
+    if (captured.has(n)) return false;
+    if (localConfig.environmentPolicy !== 'separate') return true;
+    const variant = parseEnvironmentVariant(n);
+    return variant === null || capturedVariants.has(variantKey(variant));
+  });
+
+  // 1.6. Run-level capture provenance: the fields every capture of this run
+  // that recorded an environment agrees on.
+  const environment = commonEnvironment(
+    capturedNames
+      .map((n) => readEnvironment(store.readTempMetadata(n)?.environment))
+      .filter((e): e is CaptureEnvironment => e !== null),
+  );
 
   // 2-3. Build summary + report data
-  const reportData = buildReportData(snapshots, version, missingBaselines);
+  const reportData = buildReportData(snapshots, version, missingBaselines, environment);
 
   // 4. Write results.json
   const resultsPath = path.join(reportDir, 'results.json');
@@ -136,6 +181,7 @@ function buildReportData(
   snapshots: SnapshotResult[],
   version: string,
   missingBaselines: string[] = [],
+  environment: Partial<CaptureEnvironment> | null = null,
 ): ReportData {
   const summary: ReportSummary = {
     total: snapshots.length,
@@ -150,6 +196,7 @@ function buildReportData(
     summary,
     snapshots,
     missingBaselines,
+    ...(environment ? { environment } : {}),
   };
 }
 

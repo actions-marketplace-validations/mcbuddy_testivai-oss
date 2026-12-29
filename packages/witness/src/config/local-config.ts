@@ -8,6 +8,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { validateLocalConfig } from './validate-config';
+import type { EnvironmentPolicy } from '../capture/environment';
 
 export interface LocalConfig {
   /** Pixel diff threshold (0-1). Default: 0.1 */
@@ -88,16 +89,25 @@ export interface LocalConfig {
    */
   maxDiffPixels?: number;
   /**
-   * Auto-pass render noise: when true, a snapshot whose pixels differ but
-   * whose DOM is structurally identical (the noise hint) is reported as
-   * passed — provided its diff percentage is at or below
-   * noiseMaxDiffPercent. Auto-passed snapshots keep their diff image and
-   * are labeled in the report. Default: false (hint stays a label).
+   * Auto-pass likely render noise: when true, a snapshot whose pixels
+   * differ is reported as passed (autoPassed 'noise') only when its DOM is
+   * structurally identical (dom.noiseHint) AND its computed styles were
+   * compared and are identical (dom.styleCheck 'match'), its diff is not
+   * concentrated in one area, and its diff percentage is at or below
+   * noiseMaxDiffPercent. It never passes a diff whose styles were not
+   * compared (styleCheck 'unavailable': no element map, as with `testivai
+   * witness <url>` or `testivai run`, or no comparable style digests) or
+   * changed (styleCheck 'mismatch'), nor one whose diff regions all fit in a
+   * box covering at most a third of the page (a bad capture, or a change the
+   * style check does not cover, such as size, overflow or transform): those
+   * stay changed for a human. Auto-passed snapshots keep their diff image
+   * and are labeled in the report. Default: false (the hint stays a label).
    */
   noiseAutoPass: boolean;
   /**
-   * Upper bound (diff %, 0-100) for noiseAutoPass. A DOM-identical diff
-   * larger than this still shows as changed. Default: 1.
+   * Upper bound (diff %, 0-100) for noiseAutoPass. A diff with identical
+   * DOM and computed styles that is larger than this still shows as
+   * changed. Default: 1.
    */
   noiseMaxDiffPercent: number;
   /**
@@ -117,6 +127,40 @@ export interface LocalConfig {
   maxPages?: number;
   /** Standalone mode: capture viewport. Default: 1280x800. */
   viewport?: { width: number; height: number };
+  /**
+   * Read by @testivai/mcp. When true (the default), the approve_snapshot and
+   * approve_all tools tell MCP clients to ask a person on every call (Claude
+   * Code shows its permission prompt even in auto-approving modes). Set false
+   * to let them follow the client's own permission settings instead. The
+   * server's --approval-prompt / --no-approval-prompt flag overrides this.
+   */
+  mcpApprovalPrompt?: boolean;
+  /**
+   * What a change of capture environment (browser, OS, device scale,
+   * capture method…: the recorded `environment`) since the baseline does:
+   *   - "warn" (default): never changes a status; the report says when a
+   *     diff is rendering drift rather than calling it render noise.
+   *   - "separate": adapters key each snapshot by environment,
+   *     `<name>__<browser>__<platform>`, so each browser and OS gates
+   *     against its own baselines (never keyed by version). Only baselines
+   *     of an environment this run captured can be missing.
+   *   - "strict": a snapshot whose rendering environment changed is
+   *     changed, whatever its pixels say (exit 1 with --fail-on-diff).
+   */
+  environmentPolicy?: EnvironmentPolicy;
+  /**
+   * Opt-in: attribute names (e.g. ["data-testid"]) that anchor element
+   * paths in the element map. An element's path then starts at its nearest
+   * ancestor-or-self carrying one of them with a value unique in the page:
+   * `div[data-testid="board"] > div.css-146c3p1` instead of a
+   * `div.css-…:nth-of-type(4)` chain from body. Content inserted above an
+   * anchored element no longer renames it, so a moved element reads as a
+   * shift. Listed order is the precedence; a value used twice is not an
+   * anchor. Unset (the default): paths are unchanged. Changing it changes
+   * the paths, so styles are not compared against baselines captured with
+   * another setting until they are re-approved.
+   */
+  elementIdAttributes?: string[];
 }
 
 const DEFAULT_CONFIG: LocalConfig = {
@@ -128,6 +172,7 @@ const DEFAULT_CONFIG: LocalConfig = {
   noiseAutoPass: false,
   noiseMaxDiffPercent: 1,
   stabilize: true,
+  environmentPolicy: 'warn',
 };
 
 const CONFIG_FILENAME = 'config.json';

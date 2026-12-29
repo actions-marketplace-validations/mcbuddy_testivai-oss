@@ -9,25 +9,74 @@
  * 3-column diff view, approve command copy button, image zoom overlay.
  */
 
-import type { ReportData, SnapshotResult } from './results';
+import { describeRegions, diffShape, NOISE_MAX_DIFF_PERCENT, STYLE_CHECK_DOES_NOT_COVER } from './diff-shape';
+import type { ReportData, SnapshotDomSignal, SnapshotResult } from './results';
+import { describeSizeChange, explainHeightChange, formatSizeMismatch, formatSizes, sizeMismatchKind } from './size-mismatch';
+import {
+  describeCaptureMethod,
+  describeEnvironmentChange,
+  environmentChangeGroups,
+  environmentChangeLine,
+  isRenderingDrift,
+  snapshotEnvironmentChange,
+} from './environment';
+import { snapshotAnchorId } from './anchor';
+import { captureHealthReading } from './health';
+
+export { snapshotAnchorId };
+
+/** A line shown at the top of the report. */
+export interface ReportNotice {
+  text: string;
+  /** Linked after the text, in order; a link to anything but an https URL is left out. */
+  links?: Array<{ href: string; label: string }>;
+  /** 'warning' for something the reader should weigh (a fork's results). Default 'info'. */
+  tone?: 'info' | 'warning';
+}
+
+export interface RenderOptions {
+  notices?: ReportNotice[];
+  /** Ask search engines not to index the page (a report published to a site). */
+  noindex?: boolean;
+  /**
+   * Add a Content-Security-Policy that lets the page use only its own inline
+   * styles and scripts and its own images: nothing loaded from or sent to
+   * another site, no forms, no base URL. For a published report, whose data
+   * can come from a fork's CI run: defence in depth behind the escaping.
+   */
+  csp?: boolean;
+}
+
+/** All a report needs: its inline styles and scripts, and its images. */
+export const REPORT_CSP = [
+  "default-src 'none'",
+  "img-src 'self'",
+  "style-src 'unsafe-inline'",
+  "script-src 'unsafe-inline'",
+  "base-uri 'none'",
+  "form-action 'none'",
+].join('; ');
 
 /**
  * Render a standalone HTML report from report data.
  */
-export function renderHtml(data: ReportData): string {
+export function renderHtml(data: ReportData, options: RenderOptions = {}): string {
   const { summary, snapshots, version, timestamp } = data;
 
   const changed = snapshots.filter((s) => s.status === 'changed');
   const newSnapshots = snapshots.filter((s) => s.status === 'new');
   const passed = snapshots.filter((s) => s.status === 'passed');
   const missing = data.missingBaselines ?? [];
+  // One line per environment change shared by two or more snapshots; a
+  // single snapshot's own verdict already says it.
+  const envGroups = environmentChangeGroups(snapshots).filter((g) => g.snapshots.length >= 2);
 
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>TestivAI Visual Report</title>
+  ${options.csp ? `<meta http-equiv="Content-Security-Policy" content="${REPORT_CSP}">\n  ` : ''}<meta name="viewport" content="width=device-width, initial-scale=1.0">
+  ${options.noindex ? '<meta name="robots" content="noindex, nofollow">\n  ' : ''}<title>TestivAI Visual Report</title>
   <style>
     /* ── Theme tokens ─────────────────────────────────────────────────────
        Light is the default (no attribute); html[data-theme="dark"] overrides.
@@ -126,10 +175,17 @@ export function renderHtml(data: ReportData): string {
     .section-title.new { color: var(--new); } .section-title.new::before { background: var(--new); }
     .section-title.passed { color: var(--passed); } .section-title.passed::before { background: var(--passed); }
 
+    /* Notices at the top of a published report (run, pull request, fork) */
+    .report-notice { background: var(--info-bg); border: 1px solid var(--border-soft); border-left: 4px solid var(--info); border-radius: 10px; padding: 10px 14px; margin-bottom: 12px; font-size: 13px; }
+    .report-notice.warning { background: var(--new-bg); border-left-color: var(--new); }
+    .report-notice a { color: var(--link); }
+
     /* Snapshot card */
     .snapshot { background: var(--surface); border: 1px solid var(--border-soft); border-radius: 14px; padding: 20px; margin-bottom: 16px; box-shadow: var(--shadow); }
     .snapshot-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
-    .snapshot-name { font-size: 15px; font-weight: 650; }
+    .snapshot-name { font-size: 15px; font-weight: 650; color: inherit; text-decoration: none; }
+    .snapshot-name:hover { text-decoration: underline; }
+    .snapshot:target { outline: 2px solid var(--accent); outline-offset: 2px; }
     .snapshot-badge { padding: 3px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; text-transform: capitalize; }
     .badge-changed { background: var(--changed-bg); color: var(--changed); }
     .badge-new { background: var(--new-bg); color: var(--new); }
@@ -144,16 +200,30 @@ export function renderHtml(data: ReportData): string {
     .analysis-mcp code { background: var(--code-bg); border-radius: 3px; padding: 1px 4px; }
     .verdict { display: flex; gap: 8px; align-items: flex-start; padding: 10px 12px; border-radius: 8px; font-size: 13px; line-height: 1.5; font-weight: 550; margin-bottom: 8px; }
     .verdict.v-noise { background: var(--info-bg); color: var(--info); border: 1px solid var(--info); border-color: color-mix(in srgb, var(--info) 30%, transparent); }
+    /* Identical DOM, styles not compared: unknown, so a warning look (dashed = not verified), never the info-blue noise style */
+    .verdict.v-unverified { background: var(--new-bg); color: var(--new); border: 1px dashed color-mix(in srgb, var(--new) 55%, transparent); }
+    /* Identical DOM and styles, but a diff concentrated in one area or large: not noise, a warning look */
+    .verdict.v-unexplained { background: var(--new-bg); color: var(--new); border: 1px solid color-mix(in srgb, var(--new) 30%, transparent); }
     .verdict.v-style { background: var(--new-bg); color: var(--new); border: 1px solid color-mix(in srgb, var(--new) 30%, transparent); }
+    .verdict.v-drift { background: var(--info-bg); color: var(--info); border: 1px solid color-mix(in srgb, var(--info) 30%, transparent); }
+    .env-notice { background: var(--info-bg); border: 1px solid color-mix(in srgb, var(--info) 30%, transparent); border-radius: 10px; padding: 14px 16px; margin-bottom: 24px; font-size: 13px; color: var(--info); }
+    .env-notice code { background: var(--code-bg); border-radius: 3px; padding: 1px 5px; font-size: 12px; }
+    .env-hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
+    .verdict.v-size { background: var(--changed-bg); color: var(--changed); border: 1px solid color-mix(in srgb, var(--changed) 30%, transparent); }
     .verdict.v-structural { background: var(--changed-bg); color: var(--changed); border: 1px solid color-mix(in srgb, var(--changed) 30%, transparent); }
     .verdict.v-shift { background: var(--info-bg); color: var(--info); border: 1px solid color-mix(in srgb, var(--info) 30%, transparent); }
     .verdict.v-new { background: var(--new-bg); color: var(--new); border: 1px solid color-mix(in srgb, var(--new) 30%, transparent); }
     .verdict.v-pass { background: var(--passed-bg); color: var(--passed); border: 1px solid color-mix(in srgb, var(--passed) 30%, transparent); }
+    /* Unhealthy capture: a font, stylesheet or other asset failed to load; never the noise style */
+    .verdict.v-unhealthy { background: var(--changed-bg); color: var(--changed); border: 1px dashed color-mix(in srgb, var(--changed) 55%, transparent); }
+    .health-hint { font-size: 12px; color: var(--new); margin-top: 6px; }
     .verdict code { background: var(--code-bg); border-radius: 3px; padding: 1px 4px; font-size: 12px; }
 
-    /* DOM noise hint */
+    /* DOM / style signal */
     .dom-hint { display: flex; align-items: center; gap: 8px; margin-top: 8px; padding: 9px 12px; border-radius: 8px; font-size: 12px; line-height: 1.5; }
     .dom-hint.noise { background: var(--info-bg); color: var(--info); }
+    .dom-hint.unverified { background: var(--new-bg); color: var(--new); border: 1px dashed color-mix(in srgb, var(--new) 55%, transparent); }
+    .dom-hint.unexplained { background: var(--new-bg); color: var(--new); }
     .dom-hint.changed { background: var(--surface); border: 1px solid var(--border-soft); color: var(--text); }
     .dom-hint.style-changed { background: var(--new-bg); color: var(--new); }
     .dom-hint.style-changed code { background: var(--code-bg); border-radius: 3px; padding: 1px 4px; font-size: 11px; }
@@ -223,7 +293,7 @@ export function renderHtml(data: ReportData): string {
       .sidebar.open { transform: translateX(0); }
       .sidebar-backdrop.active { display: block; }
       .main { margin-left: 0; padding: 16px; max-width: 100%; }
-      .section { scroll-margin-top: 64px; }
+      .section, .snapshot { scroll-margin-top: 64px; }
       .snapshot { padding: 14px; }
       .snapshot-header { flex-wrap: wrap; gap: 6px; }
       .diff-view, .diff-view.two-col { grid-template-columns: 1fr; }
@@ -270,16 +340,27 @@ export function renderHtml(data: ReportData): string {
 
     <div class="oss-notice">
       <h4>Pixel-exact mode</h4>
-      <p>Dynamic content (images, fonts, animations) may cause false positives. The <strong>DOM unchanged</strong> hint identifies likely render noise.</p>
+      <p>Playwright, WebdriverIO, Selenium and <code>testivai witness</code> captures are stabilized by default (animations, transitions, caret, web fonts). Other dynamic content (timestamps, ads, rotating images) still shows up as a diff until you configure it.</p>
+      <p>Noise is labeled, not removed: <strong>DOM unchanged</strong> with matching computed styles means likely render noise only when the diff is also small and scattered; a diff concentrated in one area, or over ${NOISE_MAX_DIFF_PERCENT}% of pixels, gets its own verdict. When styles were not compared, a stylesheet-only change is not ruled out. A capture whose web fonts or stylesheets failed to load reads <strong>Unhealthy capture</strong>, never noise.</p>
       <p>To reduce noise:<br>
-        • Raise <code>threshold</code> in <code>.testivai/config.json</code><br>
-        • Add <code>ignoreSelectors</code> for dynamic elements<br>
-        • Use <code>mode: "collapse"</code> for variable-height regions
+        • Add <code>ignoreSelectors</code> or <code>mask</code> for dynamic elements<br>
+        • For variable-height regions, ignore them with <code>mode: "collapse"</code> (<code>@testivai/witness-playwright</code> only)<br>
+        • Raise <code>threshold</code>, or set <code>maxDiffPercent</code> / <code>maxDiffPixels</code> / <code>shiftTolerance</code> in <code>.testivai/config.json</code>
       </p>
     </div>
   </aside>
 
   <main class="main">
+    ${renderNotices(options.notices ?? [])}
+    ${envGroups
+      .map(
+        (g) => `
+    <div class="env-notice">
+      <div>${escapeHtml(environmentChangeLine(g))}</div>
+      ${g.snapshots.slice(0, 20).map((n) => `<code>${escapeHtml(n)}</code>`).join(' ')}${g.snapshots.length > 20 ? ' …' : ''}
+    </div>`,
+      )
+      .join('')}
     ${missing.length > 0 ? `
     <div class="missing-notice">
       <div class="m-title">${missing.length} baseline${missing.length === 1 ? '' : 's'} received no capture this run</div>
@@ -389,6 +470,28 @@ export function renderHtml(data: ReportData): string {
 </html>`;
 }
 
+/** The notices at the top of the report; a link only to an https page. */
+function renderNotices(notices: ReportNotice[]): string {
+  return notices
+    .map((n) => {
+      const links = (n.links ?? [])
+        .filter((l) => isHttpsUrl(l.href))
+        .map((l) => ` · <a href="${escapeHtml(l.href)}">${escapeHtml(l.label)}</a>`)
+        .join('');
+      return `<div class="report-notice ${n.tone === 'warning' ? 'warning' : 'info'}">${escapeHtml(n.text)}${links}</div>`;
+    })
+    .join('\n    ');
+}
+
+function isHttpsUrl(value: string): boolean {
+  if (/[\s"'<>`\\]/.test(value)) return false;
+  try {
+    return new URL(value).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 function renderSnapshot(snapshot: SnapshotResult): string {
   const badgeClass = snapshot.status === 'changed' ? 'badge-changed' : snapshot.status === 'new' ? 'badge-new' : 'badge-passed';
 
@@ -401,18 +504,20 @@ function renderSnapshot(snapshot: SnapshotResult): string {
   else if (hasCurrent && !hasBaseline) gridClass += ' one-col';
   else gridClass += ' two-col';
 
+  const anchor = snapshotAnchorId(snapshot.name);
+
   return `
-    <div class="snapshot">
+    <div class="snapshot" id="${anchor}">
       <div class="snapshot-header">
-        <span class="snapshot-name">${escapeHtml(snapshot.name)}</span>
+        <a class="snapshot-name" href="#${anchor}" title="Link to this snapshot">${escapeHtml(snapshot.name)}</a>
         <span class="snapshot-badge ${badgeClass}">${snapshot.status}</span>
       </div>
       ${renderStats(snapshot)}
       ${renderAnalysis(snapshot)}
       <div class="${gridClass}">
-        ${hasBaseline ? `<div class="diff-col"><label>Baseline</label><img src="${snapshot.baselinePath}" alt="Baseline"></div>` : ''}
-        ${hasDiff ? `<div class="diff-col"><label>Diff <span class="heat-legend" title="Heatmap: color = difference magnitude">subtle <span class="heat-bar"></span> strong</span></label><img src="${snapshot.diffPath}" alt="Diff heatmap"></div>` : ''}
-        ${hasCurrent ? `<div class="diff-col"><label>Current</label><img src="${snapshot.currentPath}" alt="Current"></div>` : ''}
+        ${hasBaseline ? `<div class="diff-col"><label>Baseline</label><img src="${escapeHtml(snapshot.baselinePath ?? '')}" alt="Baseline"></div>` : ''}
+        ${hasDiff ? `<div class="diff-col"><label>Diff <span class="heat-legend" title="Heatmap: color = difference magnitude">subtle <span class="heat-bar"></span> strong</span></label><img src="${escapeHtml(snapshot.diffPath ?? '')}" alt="Diff heatmap"></div>` : ''}
+        ${hasCurrent ? `<div class="diff-col"><label>Current</label><img src="${escapeHtml(snapshot.currentPath ?? '')}" alt="Current"></div>` : ''}
       </div>
       ${snapshot.status === 'changed' || snapshot.status === 'new' ? `
       <div class="approve-cmd">
@@ -431,8 +536,11 @@ function renderStats(snapshot: SnapshotResult): string {
   const parts: string[] = [];
   if (snapshot.status === 'changed' || snapshot.autoPassed) {
     parts.push(
-      `Diff: ${snapshot.diffPercent.toFixed(2)}% (${snapshot.diffCount} pixels)${snapshot.autoPassed ? ` — auto-passed: ${snapshot.autoPassed === 'noise' ? 'DOM unchanged, within noise tolerance' : snapshot.autoPassed === 'shift' ? 'pure element shifts within layout tolerance' : 'within configured diff tolerance'}` : ''}`,
+      `Diff: ${snapshot.diffPercent.toFixed(2)}% (${snapshot.diffCount} pixels)${snapshot.autoPassed ? ` — auto-passed: ${autoPassNote(snapshot)}` : ''}`,
     );
+  }
+  if (snapshot.sizeMismatch) {
+    parts.push(escapeHtml(formatSizeMismatch(snapshot.sizeMismatch)));
   }
   if (snapshot.baselineApprovedAt) {
     const d = new Date(snapshot.baselineApprovedAt);
@@ -444,6 +552,21 @@ function renderStats(snapshot: SnapshotResult): string {
   return `<div class="snapshot-stats">${parts.join(' · ')}</div>`;
 }
 
+/** Why an auto-passed snapshot passed, in the words of its criterion. */
+function autoPassNote(snapshot: SnapshotResult): string {
+  if (snapshot.autoPassed === 'noise') {
+    // noiseAutoPass requires styleCheck 'match' and a diff not concentrated
+    // in one area; results written before those rules could carry a 'noise'
+    // pass whose styles were never compared, or whose diff sits in one area.
+    if (snapshot.dom?.styleCheck !== 'match') return 'DOM unchanged, styles not compared, within noise tolerance';
+    return diffShape(snapshot).kind === 'concentrated'
+      ? 'DOM and computed styles unchanged, within noise tolerance, but the diff is concentrated in one area'
+      : 'DOM and computed styles unchanged, within noise tolerance';
+  }
+  if (snapshot.autoPassed === 'shift') return 'pure element shifts within layout tolerance';
+  return 'within configured diff tolerance';
+}
+
 /**
  * The "Layered analysis" panel: a synthesized verdict headline followed by
  * the individual evidence layers (DOM/style signal, attributed regions,
@@ -452,7 +575,9 @@ function renderStats(snapshot: SnapshotResult): string {
  */
 function renderAnalysis(snapshot: SnapshotResult): string {
   const verdict = renderVerdict(snapshot);
-  const layers = [renderDomHint(snapshot), renderRegions(snapshot), renderMasks(snapshot)].filter(Boolean).join('');
+  const layers = [renderDomHint(snapshot), renderHealthWarnings(snapshot), renderEnvironment(snapshot), renderRegions(snapshot), renderMasks(snapshot)]
+    .filter(Boolean)
+    .join('');
   if (!verdict && !layers) return '';
 
   return `
@@ -468,17 +593,130 @@ function renderAnalysis(snapshot: SnapshotResult): string {
 
 /**
  * Verdict headline: one plain-language line synthesizing the layers, in
- * priority order — style-only change (real) > page shift (injected content)
- * > structural DOM change > render noise > new snapshot > auto-pass.
+ * priority order — new snapshot > size change (the page grew or shrank, or
+ * the viewport differs) > style-only change (real) > page shift (injected
+ * content) > structural DOM change > identical DOM > auto-pass.
+ *
+ * Identical DOM is only "likely render noise" when the computed styles were
+ * compared and match (styleCheck 'match') AND the diff is small and
+ * scattered (diffShape). With styleCheck 'unavailable' (or missing, in older
+ * results) styles were not compared, so a stylesheet-only change is not
+ * ruled out: that case gets its own warning, never the noise wording. With
+ * matching styles, a diff concentrated in one area or large gets its own
+ * warning too: a bad capture, or a change the style check does not cover.
  */
 function renderVerdict(snapshot: SnapshotResult): string {
-  if (snapshot.status === 'passed' && !snapshot.autoPassed) return '';
+  // An unhealthy capture outranks every other reading: what it shows is not
+  // the page as built, so the layers below describe a broken capture.
+  const unhealthy = unhealthyVerdict(snapshot);
+  if (unhealthy) return unhealthy;
+  if (snapshot.status === 'new') return baseVerdict(snapshot);
+  const change = snapshotEnvironmentChange(snapshot);
+  if (change && snapshot.environment?.policy === 'strict') {
+    return `<div class="verdict v-size"><span>Environment changed (strict policy) — ${escapeHtml(change)} since the baseline. environmentPolicy is "strict", so this snapshot is changed whatever its pixels say (${snapshot.diffPercent.toFixed(2)}% differ). Approve it to re-baseline in this environment, or capture it in the baseline's.</span></div>`;
+  }
+  const env = snapshot.environment;
+  if (change && env?.baseline && env.candidate && snapshot.sizeMismatch && env.renderingDelta.includes('adapter.captureMethod')) {
+    const from = describeCaptureMethod(env.baseline.adapter.captureMethod);
+    const to = describeCaptureMethod(env.candidate.adapter.captureMethod);
+    const dom = snapshot.dom?.changed && snapshot.dom.summary ? ` The DOM also changed (${escapeHtml(summarizeDom(snapshot.dom.summary))}): review that on its own.` : '';
+    return `<div class="verdict v-drift"><span>Capture method changed — ${escapeHtml(from)} → ${escapeHtml(to)} since the baseline (${escapeHtml(formatSizes(snapshot.sizeMismatch))}): the size change comes from how the screenshot was taken, not from the page. Re-baseline with this capture method, or capture the way the baseline was.${dom}</span></div>`;
+  }
+  if (change && isRenderingDrift(snapshot)) {
+    const size = snapshot.sizeMismatch ? `; that also explains the size change (${escapeHtml(formatSizeMismatch(snapshot.sizeMismatch))})` : '';
+    const next =
+      snapshot.status === 'changed'
+        ? 'Re-baseline once the images are confirmed to match apart from rendering.'
+        : `Auto-passed by the '${escapeHtml(snapshot.autoPassed ?? '')}' criterion; re-baseline in this environment so the tolerance keeps measuring the page, not the machine.`;
+    return `<div class="verdict v-drift"><span>Rendering drift — the environment changed since the baseline (${escapeHtml(change)}), and the DOM and computed styles are identical: the machine changed, not the page${size}. ${next}</span></div>`;
+  }
+  const base = baseVerdict(snapshot);
+  if (change && base && (snapshot.status === 'changed' || snapshot.autoPassed)) {
+    const note = ` The environment also changed since the baseline (${escapeHtml(change)}), which can add rendering differences of its own.`;
+    return base.replace(/<\/span><\/div>$/, `${note}</span></div>`);
+  }
+  return base;
+}
+
+const capitalize = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+
+/**
+ * "Unhealthy capture" when either side is unhealthy (report/health.ts), with
+ * an environment change after it: unhealthy first, rendering drift too when
+ * both are true. Empty otherwise.
+ */
+function unhealthyVerdict(snapshot: SnapshotResult): string {
+  const reading = captureHealthReading(snapshot.captureHealth);
+  if (!reading) return '';
+  let then: string;
+  if (snapshot.status === 'new') then = `This is a first capture: ${reading.next}.`;
+  else if (snapshot.status === 'passed') {
+    const who = reading.side === 'both' ? 'neither image shows' : reading.side === 'baseline' ? 'the baseline does not show' : 'the current capture does not show';
+    const passed = snapshot.autoPassed ? `It auto-passed by the '${snapshot.autoPassed}' criterion` : 'It passed';
+    then = `${passed}, but ${who} the page as built: ${reading.next}.`;
+  } else then = `${capitalize(reading.next)}.`;
+  let env = '';
+  const change = snapshotEnvironmentChange(snapshot);
+  if (change && snapshot.status === 'changed') {
+    if (snapshot.environment?.policy === 'strict') env = ` Environment changed too (strict policy) — ${change} since the baseline.`;
+    else if (isRenderingDrift(snapshot)) env = ` Rendering drift too — the environment changed since the baseline (${change}), with the DOM and computed styles identical; judge it once the capture is healthy.`;
+    else env = ` The environment also changed since the baseline (${change}), which can add rendering differences of its own.`;
+  }
+  return `<div class="verdict v-unhealthy"><span>Unhealthy capture — ${escapeHtml(reading.detail)}. ${escapeHtml(then)}${escapeHtml(env)}</span></div>`;
+}
+
+/** What else failed to load (broken images, failed scripts): a layer, never a verdict. */
+function renderHealthWarnings(snapshot: SnapshotResult): string {
+  const warnings = snapshot.captureHealth?.warnings ?? [];
+  if (warnings.length === 0) return '';
+  return `
+      <div class="health-hint">Capture warnings — ${escapeHtml(warnings.join('; '))}</div>`;
+}
+
+/** The verdict without the environment: what the page-side layers say. */
+function baseVerdict(snapshot: SnapshotResult): string {
+  // A DOM change never decides the status: the pixels do. A pass whose DOM
+  // differs is reported as information, with nothing to approve.
+  if (snapshot.status === 'passed' && !snapshot.autoPassed) {
+    if (snapshot.dom?.changed && snapshot.dom.summary) {
+      return `<div class="verdict v-pass"><span>Passed — nothing visible changed, but the DOM differs (${escapeHtml(summarizeDom(snapshot.dom.summary))}): hidden or off-screen content, or markup with no painted effect. Nothing to approve; worth knowing if the change was meant to be visible.</span></div>`;
+    }
+    return '';
+  }
 
   if (snapshot.status === 'new') {
     return `<div class="verdict v-new"><span>First capture — no baseline yet. Review the image, then approve to make it the baseline.</span></div>`;
   }
 
-  if (snapshot.dom?.styleCheck === 'mismatch' && snapshot.dom.styleChanges) {
+  // A size change outranks every other reading: the diff is on a padded
+  // canvas, so the pixel layers describe the padding before anything else.
+  if (snapshot.sizeMismatch) {
+    const change = `${escapeHtml(describeSizeChange(snapshot.sizeMismatch))} (${escapeHtml(formatSizes(snapshot.sizeMismatch))})`;
+    if (sizeMismatchKind(snapshot.sizeMismatch) === 'width') {
+      return `<div class="verdict v-size"><span>Size changed — ${change} between the two captures, so this is not a page change. Re-capture at the baseline's viewport and device scale, or re-baseline if the new size is intended.</span></div>`;
+    }
+    // The band at the bottom is the new height, not where the change is: the
+    // shared reading places it with the page shift and the DOM signal.
+    const identical = Boolean(snapshot.dom && !snapshot.dom.changed);
+    const dom = snapshot.dom?.changed && snapshot.dom.summary
+      ? `; DOM ${escapeHtml(summarizeDom(snapshot.dom.summary))}`
+      : identical
+        ? '; DOM identical'
+        : '';
+    const reading = escapeHtml(explainHeightChange(snapshot.sizeMismatch, { dom: snapshot.dom, pageShift: snapshot.pageShift }));
+    const closing = identical ? 'Compare the images before approving.' : 'Compare the images and confirm the change is intended before approving.';
+    return `<div class="verdict v-size"><span>Size changed — ${change}${dom}: ${reading}. ${closing}</span></div>`;
+  }
+
+  // Auto-passed within a tolerance although the DOM changed: say so, and
+  // never ask for an approval there is nothing to give.
+  if (snapshot.autoPassed && snapshot.dom?.changed && snapshot.dom.summary) {
+    return `<div class="verdict v-pass"><span>Auto-passed via the <code>${escapeHtml(snapshot.autoPassed)}</code> criterion — within the configured tolerance, but the DOM differs (${escapeHtml(summarizeDom(snapshot.dom.summary))}). Nothing to approve; check the tolerance is meant to cover a markup change.</span></div>`;
+  }
+
+  // Style-only only when the DOM is unchanged: a class or style attribute
+  // change restyles elements too, and that is a structural change below.
+  if (snapshot.dom?.styleCheck === 'mismatch' && snapshot.dom.styleChanges && !snapshot.dom.changed) {
     const n = snapshot.dom.styleChanges.count;
     const first = snapshot.dom.styleChanges.elements[0];
     const el = first ? `<code>${escapeHtml(first.split(' > ').slice(-1)[0])}</code>` : '';
@@ -491,34 +729,60 @@ function renderVerdict(snapshot: SnapshotResult): string {
   }
 
   if (snapshot.dom?.changed && snapshot.dom.summary) {
-    const s = snapshot.dom.summary;
-    const parts: string[] = [];
-    if (s.added > 0) parts.push(`${s.added} added`);
-    if (s.removed > 0) parts.push(`${s.removed} removed`);
-    if (s.attributeChanges > 0) parts.push(`${s.attributeChanges} attribute`);
-    if (s.textChanges) parts.push(`${s.textChanges} text`);
-    return `<div class="verdict v-structural"><span>Structural change — the DOM differs (${escapeHtml(parts.join(', ') || 'structural difference')}). Review the diff and confirm the change is intended before approving.</span></div>`;
+    return `<div class="verdict v-structural"><span>Structural change — the DOM differs (${escapeHtml(summarizeDom(snapshot.dom.summary))}). Review the diff and confirm the change is intended before approving.</span></div>`;
   }
 
   if (snapshot.dom?.noiseHint) {
-    return `<div class="verdict v-noise"><span>Likely render noise — pixels differ but the DOM${snapshot.dom.styleCheck === 'match' ? ' and computed styles are' : ' is'} identical (anti-aliasing, font hinting). Worth a glance, not a block.</span></div>`;
+    if (snapshot.dom.styleCheck === 'match') {
+      const shape = diffShape(snapshot);
+      // An auto-passed snapshot has nothing to approve.
+      const next = snapshot.status === 'changed' ? 'Compare the images before approving.' : 'Compare the images before relying on the auto-pass.';
+      if (shape.kind === 'concentrated') {
+        return `<div class="verdict v-unexplained"><span>Diff concentrated in one area — the DOM and computed styles are identical, but ${describeRegions(shape)}, changed. Render noise is small and scattered, so this is a bad capture, or a change the style check does not cover (${STYLE_CHECK_DOES_NOT_COVER}). ${next}</span></div>`;
+      }
+      if (shape.kind === 'large') {
+        return `<div class="verdict v-unexplained"><span>Large diff — the DOM and computed styles are identical, but ${snapshot.diffPercent.toFixed(2)}% of pixels differ, spread across the page: more than render noise usually changes. Often fonts or rendering that differ between the machines that captured the baseline and the current image; it can also be a bad capture or a change the style check does not cover (${STYLE_CHECK_DOES_NOT_COVER}). ${next}</span></div>`;
+      }
+      return `<div class="verdict v-noise"><span>Likely render noise — pixels differ but the DOM and computed styles are identical and the diff is small and scattered (anti-aliasing, font hinting). Worth a glance, not a block.</span></div>`;
+    }
+    return `<div class="verdict v-unverified"><span>Styles not compared — could be render noise or a stylesheet-only change: pixels differ and the DOM is identical, but computed styles were not compared (no comparable style digests on both sides), so a stylesheet-only change is not ruled out. Compare the images before approving.</span></div>`;
   }
 
   if (snapshot.autoPassed) {
-    return `<div class="verdict v-pass"><span>Auto-passed via the <code>${snapshot.autoPassed}</code> criterion — reported for transparency, no action needed.</span></div>`;
+    return `<div class="verdict v-pass"><span>Auto-passed via the <code>${escapeHtml(snapshot.autoPassed)}</code> criterion — reported for transparency, no action needed.</span></div>`;
   }
 
   return '';
 }
 
+/** The DOM summary's non-zero buckets: "4 added, 2 text". */
+function summarizeDom(s: NonNullable<SnapshotDomSignal['summary']>): string {
+  const parts: string[] = [];
+  if (s.added > 0) parts.push(`${s.added} added`);
+  if (s.removed > 0) parts.push(`${s.removed} removed`);
+  if (s.attributeChanges > 0) parts.push(`${s.attributeChanges} attribute`);
+  if (s.textChanges) parts.push(`${s.textChanges} text`);
+  return parts.join(', ') || 'structural difference';
+}
+
 /**
- * Render the DOM noise-hint badge for a snapshot.
+ * Render the DOM / style signal badge for a snapshot.
  *
- * Two states (DOM hint is only meaningful for `changed` snapshots that
- * have DOM data captured on both sides):
- *   - noiseHint: pixels differ but DOM is unchanged → "likely render noise"
- *   - changed:   pixels and DOM both differ → show counts so the reviewer
- *                can decide whether the change is intentional
+ * Five states (the DOM signal is only computed for `changed` snapshots
+ * that have DOM data captured on both sides):
+ *   - style-changed: DOM identical, computed styles differ (styleCheck
+ *                    'mismatch') → a real change, never noise
+ *   - noise:         DOM identical, computed styles compared and identical
+ *                    (styleCheck 'match'), diff small and scattered →
+ *                    "likely render noise", not proof
+ *   - unexplained:   DOM identical and styles match, but the diff is
+ *                    concentrated in one area or large → a bad capture or a
+ *                    change the style check does not cover
+ *   - unverified:    DOM identical, styles not compared (styleCheck
+ *                    'unavailable', or missing in older results) → could be
+ *                    render noise or a stylesheet-only change
+ *   - changed:       pixels and DOM both differ → show counts so the
+ *                    reviewer can decide whether the change is intentional
  *
  * Returns empty string when no DOM data was captured (the adapter didn't
  * record `dom.html`); we don't want to confuse the user with "no signal".
@@ -528,30 +792,59 @@ function renderDomHint(snapshot: SnapshotResult): string {
 
   // Style fingerprint verdict: identical DOM but changed computed styles
   // is a REAL change (the stylesheet-only case) — never noise.
-  if (snapshot.dom.styleCheck === 'mismatch' && snapshot.dom.styleChanges) {
-    const els = snapshot.dom.styleChanges.elements
-      .slice(0, 3)
-      .map((p) => `<code>${escapeHtml(p.split(' > ').slice(-1)[0])}</code>`)
-      .join(', ');
-    const n = snapshot.dom.styleChanges.count;
+  const styleChanges = snapshot.dom.styleCheck === 'mismatch' ? snapshot.dom.styleChanges : undefined;
+  const restyled = styleChanges
+    ? `${styleChanges.elements
+        .slice(0, 3)
+        .map((p) => `<code>${escapeHtml(p.split(' > ').slice(-1)[0])}</code>`)
+        .join(', ')}${styleChanges.count > 3 ? ', …' : ''}`
+    : '';
+  if (styleChanges && !snapshot.dom.changed) {
+    const els = restyled;
+    const n = styleChanges.count;
     return `
       <div class="dom-hint style-changed" title="DOM structure is identical but computed styles differ — a stylesheet-level change, not render noise.">
         <span class="label">Styles changed</span>
-        <span class="summary">— ${n} element${n === 1 ? '' : 's'} restyled with identical DOM: ${els}${n > 3 ? ', …' : ''}.</span>
+        <span class="summary">— ${n} element${n === 1 ? '' : 's'} restyled with identical DOM: ${els}.</span>
       </div>`;
   }
 
   if (snapshot.dom.noiseHint) {
-    const styleNote =
-      snapshot.dom.styleCheck === 'match'
-        ? ' Styles verified unchanged.'
-        : snapshot.dom.styleCheck === 'unavailable'
-          ? ' (Style check unavailable — no element maps on both sides.)'
-          : '';
-    return `
-      <div class="dom-hint noise" title="DOM tree is identical between baseline and candidate; the pixel diff is likely render noise.">
+    if (snapshot.dom.styleCheck === 'match') {
+      if (isRenderingDrift(snapshot)) {
+        return `
+      <div class="dom-hint noise" title="DOM tree and computed styles are identical, and the environment the page was captured in changed since the baseline.">
         <span class="label">DOM unchanged</span>
-        <span class="summary">— pixel diff is likely render noise (anti-aliasing, font hinting).${styleNote}</span>
+        <span class="summary">— styles verified unchanged; the environment changed since the baseline, so the pixel diff is rendering drift.</span>
+      </div>`;
+      }
+      const shape = diffShape(snapshot);
+      if (shape.kind === 'concentrated') {
+        return `
+      <div class="dom-hint unexplained" title="DOM tree and computed styles are identical, but the pixel diff sits in one area, which render noise does not do.">
+        <span class="label">DOM and styles unchanged, diff in one area</span>
+        <span class="summary">— ${describeRegions(shape)}: a bad capture, or a change the style check does not cover. Compare the images.</span>
+      </div>`;
+      }
+      if (shape.kind === 'large') {
+        return `
+      <div class="dom-hint unexplained" title="DOM tree and computed styles are identical, but more pixels differ than render noise usually changes.">
+        <span class="label">DOM and styles unchanged, large diff</span>
+        <span class="summary">— ${snapshot.diffPercent.toFixed(2)}% of pixels differ, spread across the page. Compare the images.</span>
+      </div>`;
+      }
+      return `
+      <div class="dom-hint noise" title="DOM tree and computed styles are identical between baseline and candidate, and the diff is small and scattered; the pixel diff is likely render noise.">
+        <span class="label">DOM unchanged</span>
+        <span class="summary">— pixel diff is likely render noise (anti-aliasing, font hinting). Styles verified unchanged; the diff is small and scattered.</span>
+      </div>`;
+    }
+    // 'unavailable', or no styleCheck at all (results from before the style
+    // check): the DOM alone cannot tell render noise from a stylesheet change.
+    return `
+      <div class="dom-hint unverified" title="DOM tree is identical between baseline and candidate, but computed styles were not compared, so a stylesheet-only change is not ruled out.">
+        <span class="label">DOM unchanged, styles not compared</span>
+        <span class="summary">— could be render noise or a stylesheet-only change (no comparable style digests on both sides). Compare the images before approving.</span>
       </div>`;
   }
 
@@ -562,11 +855,32 @@ function renderDomHint(snapshot: SnapshotResult): string {
   if (s.removed > 0) parts.push(`${s.removed} removed`);
   if (s.attributeChanges > 0) parts.push(`${s.attributeChanges} attribute change${s.attributeChanges === 1 ? '' : 's'}`);
   if (s.textChanges) parts.push(`${s.textChanges} text change${s.textChanges === 1 ? '' : 's'}`);
+  // A DOM change can restyle elements too (a class or style attribute):
+  // name them, without calling the DOM identical.
+  const alsoRestyled = styleChanges
+    ? ` Computed styles also changed on ${styleChanges.count} element${styleChanges.count === 1 ? '' : 's'}: ${restyled}.`
+    : '';
   return `
     <div class="dom-hint changed" title="Structural DOM changes detected alongside the pixel diff.">
       <span class="label">DOM changed</span>
-      <span class="summary">— ${escapeHtml(parts.join(', ') || 'structural difference')}.</span>
+      <span class="summary">— ${escapeHtml(parts.join(', ') || 'structural difference')}.${alsoRestyled}</span>
     </div>`;
+}
+
+/**
+ * The environment layer: every field that changed since the baseline,
+ * rendering changes first and context after. Absent when nothing changed or
+ * a side recorded no environment.
+ */
+function renderEnvironment(snapshot: SnapshotResult): string {
+  const env = snapshot.environment;
+  if (!env || env.delta.length === 0 || !env.baseline || !env.candidate) return '';
+  const context = env.delta.filter((f) => !env.renderingDelta.includes(f));
+  const parts: string[] = [];
+  if (env.renderingDelta.length > 0) parts.push(describeEnvironmentChange(env.baseline, env.candidate, env.renderingDelta));
+  if (context.length > 0) parts.push(`context: ${describeEnvironmentChange(env.baseline, env.candidate, context)}`);
+  return `
+      <div class="env-hint">Environment changed since the baseline — ${escapeHtml(parts.join(' · '))}</div>`;
 }
 
 /**
@@ -593,7 +907,7 @@ function renderRegions(snapshot: SnapshotResult): string {
   const chips = regions
     .map(
       (r, i) =>
-        `<li><a href="#" class="region-chip${r.classification === 'shift' ? ' region-shift' : ''}" data-diff="${snapshot.diffPath ?? ''}" title="${r.diffPixels} changed pixels${r.elements?.[0] ? ' — ' + escapeHtml(r.elements[0].selector) : ''}">#${i + 1} · ${describe(r)}</a></li>`,
+        `<li><a href="#" class="region-chip${r.classification === 'shift' ? ' region-shift' : ''}" data-diff="${escapeHtml(snapshot.diffPath ?? '')}" title="${r.diffPixels} changed pixels${r.elements?.[0] ? ' — ' + escapeHtml(r.elements[0].selector) : ''}">#${i + 1} · ${describe(r)}</a></li>`,
     )
     .join('');
 
@@ -632,7 +946,7 @@ function renderMasks(snapshot: SnapshotResult): string {
         : m.source.type === 'edge'
           ? `edge <code>${escapeHtml(JSON.stringify(m.source.spec))}</code>`
           : `region <code>${escapeHtml(JSON.stringify(m.source.spec))}</code>`;
-    return `${src} → ${m.width}×${m.height} @ (${m.x}, ${m.y}) <em>(${m.source.origin})</em>`;
+    return `${src} → ${m.width}×${m.height} @ (${m.x}, ${m.y}) <em>(${escapeHtml(m.source.origin)})</em>`;
   };
 
   const maskBlock =
@@ -661,3 +975,4 @@ function escapeHtml(str: string): string {
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#039;');
 }
+

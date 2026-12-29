@@ -7,6 +7,8 @@ title: Playwright
 
 Playwright has its own dedicated TestivAI SDK — `@testivai/witness-playwright`. Unlike other frameworks, Playwright does **not** use the sidecar approach. The SDK integrates directly with Playwright's built-in browser control.
 
+Which capture features this adapter has, next to the other adapters: [adapter parity](../adapter-parity.md).
+
 ---
 
 ## Prerequisites
@@ -27,8 +29,8 @@ npm install -D @testivai/witness-playwright @playwright/test
 npx playwright install chromium
 ```
 
-:::info No CLI required
-Playwright uses a dedicated SDK, not the `@testivai/witness` CLI. Do not run `testivai run` with Playwright.
+:::info No `testivai run` wrapper
+Playwright uses a dedicated SDK — run your tests with `npx playwright test`, not `testivai run`. The `testivai` CLI is still what gates CI (`npx testivai report --fail-on-diff`); it ships as a dependency of the SDK.
 :::
 
 ---
@@ -54,7 +56,7 @@ The reporter detects this file and switches to local mode automatically. **Skip 
 Tolerance & capture settings (all optional — full reference in [Getting Started](../intro.md)):
 
 - `maxDiffPercent` / `maxDiffPixels` — diffs within these bounds report as **passed** (labeled `autoPassed` in the report and `results.json`)
-- `noiseAutoPass` + `noiseMaxDiffPercent` — auto-pass DOM-identical diffs (the noise hint) within the bound
+- `noiseAutoPass` + `noiseMaxDiffPercent` — auto-pass likely render noise within the bound: only diffs whose DOM is identical **and** whose computed styles were compared and match (`styleCheck: "match"`) **and** whose diff is not concentrated in one area. It never passes style-only changes, diffs whose styles were not compared, or diffs concentrated in one area (changed in this release: earlier versions also passed the last two)
 - `stabilize` (default `true`) — before every capture: animations/transitions frozen, caret hidden, web fonts awaited — the top causes of flaky visual diffs, neutralized by default
 - `ignoreSelectors` — elements hidden (`visibility: hidden`) during capture
 
@@ -73,10 +75,6 @@ export default defineConfig({
     ['@testivai/witness-playwright/reporter', {
       // Optional configuration
       debug: false, // Set to true for verbose logging
-      compression: {
-        compressUploads: true, // Enable compression for large payloads
-        compressionThreshold: 5 * 1024 * 1024, // 5MB threshold
-      }
     }]
   ],
   use: {
@@ -107,7 +105,7 @@ the test run, compare once in the gate step. See the
 
 ## 4. Add Capture Calls
 
-Import `testivai` from the SDK and call `testivai.witness(page, testInfo, 'name')` in your tests.
+Import `witness` from the SDK and call `witness(page, testInfo, 'name')` in your tests.
 
 **Multiple Playwright projects?** Snapshots are keyed per project
 automatically: with projects `chromium-desktop` and `mobile-safari`, the
@@ -117,16 +115,16 @@ keep plain names. An optional fourth argument takes per-snapshot overrides, e.g.
 
 ```ts
 import { test } from '@playwright/test';
-import { testivai } from '@testivai/witness-playwright';
+import { witness } from '@testivai/witness-playwright';
 
 test('homepage looks correct', async ({ page }, testInfo) => {
   await page.goto('http://localhost:3000');
-  await testivai.witness(page, testInfo, 'homepage');
+  await witness(page, testInfo, 'homepage');
 });
 
 test('login page looks correct', async ({ page }, testInfo) => {
   await page.goto('http://localhost:3000/login');
-  await testivai.witness(page, testInfo, 'login-page');
+  await witness(page, testInfo, 'login-page');
 });
 ```
 
@@ -136,24 +134,24 @@ test('login page looks correct', async ({ page }, testInfo) => {
 
 ```ts
 import { test, expect } from '@playwright/test';
-import { testivai } from '@testivai/witness-playwright';
+import { witness } from '@testivai/witness-playwright';
 
 test.describe('Visual Regression', () => {
   test('homepage', async ({ page }, testInfo) => {
     await page.goto('/');
-    await testivai.witness(page, testInfo, 'homepage');
+    await witness(page, testInfo, 'homepage');
   });
 
   test('navigation state', async ({ page }, testInfo) => {
     await page.goto('/');
     await page.click('nav a[href="/about"]');
-    await testivai.witness(page, testInfo, 'about-page');
+    await witness(page, testInfo, 'about-page');
   });
 
   test('mobile viewport', async ({ page }, testInfo) => {
     await page.setViewportSize({ width: 375, height: 812 });
     await page.goto('/');
-    await testivai.witness(page, testInfo, 'homepage-mobile');
+    await witness(page, testInfo, 'homepage-mobile');
   });
 });
 ```
@@ -202,6 +200,39 @@ The standalone `testivai witness <url>` crawler and the experimental
 
 ---
 
+## Mobile web coverage
+
+Mobile web is device emulation, not a separate runner: list one Playwright
+project per device and the capture path is unchanged.
+
+```ts
+projects: [
+  { name: 'desktop-chrome', use: { ...devices['Desktop Chrome'] } },
+  { name: 'mobile-safari',  use: { ...devices['iPhone 13'] } },
+  { name: 'mobile-chrome',  use: { ...devices['Pixel 7'] } },
+],
+```
+
+One `witness(page, testInfo, 'pricing')` call then produces
+`pricing__desktop-chrome`, `pricing__mobile-safari` and
+`pricing__mobile-chrome` — the same `<name>__<project>` keying as
+cross-browser runs (the project name is lowercased and non-alphanumerics
+become `_`), each diffed against its own baseline. A change scoped to
+a `@media (max-width: 600px)` block is flagged on the mobile variants and
+passes on desktop; DOM diff, region→selector attribution and the style check
+all work under emulation.
+
+Two caveats, covered in full in the guide: captured resolution is not
+uniform across engines — the WebKit path applies `deviceScaleFactor` while
+the Chromium path captures CSS pixels, so Mobile Chrome baselines are
+lower-fidelity than the device (harmless for detection, since each variant
+only ever compares against its own baseline) — and there is no in-project
+viewport matrix; one project per device is the mechanism today.
+
+→ Full recipe: **[Mobile web](../guides/mobile-web.md)**
+
+---
+
 ## CI/CD
 
 GitHub Actions example:
@@ -217,6 +248,7 @@ GitHub Actions example:
   run: npx playwright test
 
 - name: Visual diff gate
+  if: ${{ !cancelled() }}   # after a failing test too
   run: npx testivai report --fail-on-diff
 ```
 
@@ -237,18 +269,18 @@ useful as a smoke check, just not as the source of truth.
 | Data | Captured | Powers |
 |---|---|---|
 | Full-page PNG screenshot | Yes | The pixel diff and heatmap |
-| Page HTML snapshot | Yes | DOM diff, render-noise hint, text-change detection |
+| Page HTML snapshot | Yes | DOM diff, noise hint, text-change detection |
 | Element map (selectors, boxes, computed styles) | Yes | Region→selector attribution, shift detection, style check |
 
 Everything is written under `.testivai/temp/<name>/` and compared against `.testivai/baselines/<name>/`. Nothing leaves your machine.
 
-The screenshot and a DOM snapshot are captured — the DOM snapshot powers the render-noise hint and text-change detection, and the element map powers region→selector attribution, shift detection, and the style-change check.
+The DOM snapshot powers the DOM diff and text-change detection, and the element map powers region→selector attribution, shift detection, and the style check. Together they decide what an identical-DOM pixel diff means: *likely render noise* when the computed styles match and the diff is small and scattered, a *bad capture or a change the style check does not cover* when they match but the diff sits in one area, a *style-only change* when they differ, and *styles not compared* (could be render noise or a stylesheet-only change) when one side has no element map.
 
 ---
 
 ## How it works
 
-The Playwright SDK uses Playwright's native `page.screenshot()`, `page.evaluate()`, and browser session APIs directly — no external Chrome debugging port required. This makes it the most seamless integration for Playwright users.
+The Playwright SDK uses Playwright's native `page.screenshot()`, `page.evaluate()`, and browser session APIs directly — no external Chrome debugging port required, so the adapter runs inside the same browser context as your test.
 
 → **[See all captured layers](/how-it-works)**
 

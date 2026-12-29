@@ -12,9 +12,14 @@ branding:
 inputs:
   github-token:
     description: >
-      GitHub token. Must have contents:write (to commit baselines) and
-      pull-requests:write (to post reply comments). Use secrets.GITHUB_TOKEN
-      — no additional secrets needed.
+      GitHub token. Needs contents:write (to commit baselines),
+      pull-requests:write (to post reply comments) and actions:read (to find
+      the visual run and download its report artifact); a workflow with an
+      explicit permissions block must list all three. secrets.GITHUB_TOKEN
+      works, but GitHub starts no workflow run for a push made with it, so CI
+      does not re-run on the approve commit. Pass a fine-grained personal
+      access token or GitHub App token with the same permissions to have it
+      re-run.
     required: true
     default: ${{ github.token }}
 
@@ -45,24 +50,28 @@ runs:
   steps:
 
     # ── Step 1: Parse command, verify commenter, resolve PR branch ──────────
+    # Only the comment's first line is the command; a note, a signature or a
+    # footer below it is ignored. Parser: action/dist/approve.cjs
+    # (parseApproveCommand), which ships with this action at the same tag.
     - name: Parse command + verify permissions
       id: auth
-      uses: actions/github-script@v7
+      uses: actions/github-script@v9
+      env:
+        TESTIVAI_APPROVE_LIB: ${{ github.action_path }}/../action/dist/approve.cjs
       with:
         github-token: ${{ inputs.github-token }}
         result-encoding: json
         script: |
-          const body = context.payload.comment?.body?.trim() ?? '';
+          const approve = require(process.env.TESTIVAI_APPROVE_LIB);
 
           // Only handle /testivai commands
-          const match = body.match(/^\/testivai\s+(approve)\s*(.+)?$/i);
-          if (!match) {
+          const command = approve.parseApproveCommand(context.payload.comment?.body);
+          if (!command) {
             core.info('Not a /testivai command — skipping.');
             return { skip: true };
           }
 
-          const cmd    = match[1].toLowerCase();   // 'approve'
-          const target = (match[2] ?? '--all').trim(); // name or '--all'
+          const { cmd, target } = command; // 'approve'; names, '--all', or null: ask
 
           // Verify the commenter has write access to this repo
           let permission = 'none';
@@ -87,6 +96,19 @@ runs:
             return { skip: true };
           }
 
+          // A bare `/testivai approve` with more lines below it: the names may
+          // be on the next line, so ask rather than approve everything.
+          if (target === null) {
+            core.info('The first line names no snapshot and the comment goes on — asking for the target.');
+            await github.rest.issues.createComment({
+              owner:        context.repo.owner,
+              repo:         context.repo.repo,
+              issue_number: context.issue.number,
+              body:         approve.buildNeedsTargetReply(context.actor),
+            });
+            return { skip: true };
+          }
+
           // Resolve the PR's head branch
           const { data: pr } = await github.rest.pulls.get({
             owner:       context.repo.owner,
@@ -107,13 +129,14 @@ runs:
     # ── Step 2: Checkout the PR branch ─────────────────────────────────────
     - name: Checkout PR branch
       if: ${{ fromJson(steps.auth.outputs.result).skip != true }}
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         token: ${{ inputs.github-token }}
         ref:   ${{ fromJson(steps.auth.outputs.result).branch }}
 
     # ── Step 3: Download the visual-report artifact ─────────────────────────
     - name: Download visual-report artifact
+      id: download
       if: ${{ fromJson(steps.auth.outputs.result).skip != true }}
       shell: bash
       env:
@@ -121,6 +144,7 @@ runs:
         ARTIFACT_NAME:  ${{ inputs.artifact-name }}
         WORKFLOW_FILE:  ${{ inputs.workflow }}
         PR_BRANCH:      ${{ fromJson(steps.auth.outputs.result).branch }}
+        ARTIFACT_DIR:   ${{ runner.temp }}/testivai-artifact
       run: |
         set -euo pipefail
 
@@ -158,16 +182,26 @@ runs:
           exit 1
         fi
 
-        echo "Downloading artifact '$ARTIFACT_NAME' from run $RUN_ID..."
-        mkdir -p /tmp/testivai-artifact
+        # A re-run uploads the report again under the same name, and artifact
+        # IDs are not in upload order, so `gh run download --name` could fetch
+        # an earlier attempt's report and approve its captures. Take the newest
+        # unexpired one by creation time and download it by ID.
+        ARTIFACT_ID=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" \
+          --jq '[.artifacts[] | select(.name == $ENV.ARTIFACT_NAME and (.expired | not))] | sort_by(.created_at) | last | .id // empty')
+        if [ -z "$ARTIFACT_ID" ]; then
+          echo "::error::Run $RUN_ID has no unexpired artifact '$ARTIFACT_NAME'. Re-run the visual regression tests."
+          exit 1
+        fi
 
-        gh run download "$RUN_ID" \
-          --repo "$GITHUB_REPOSITORY" \
-          --name "$ARTIFACT_NAME" \
-          --dir  /tmp/testivai-artifact
+        echo "Downloading artifact '$ARTIFACT_NAME' (ID $ARTIFACT_ID) from run $RUN_ID..."
+        echo "run-id=$RUN_ID" >> "$GITHUB_OUTPUT"
+        mkdir -p "$ARTIFACT_DIR"
+        gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$ARTIFACT_DIR.zip"
+        unzip -q -o "$ARTIFACT_DIR.zip" -d "$ARTIFACT_DIR"
+        rm -f "$ARTIFACT_DIR.zip"
 
         echo "Artifact downloaded. Contents:"
-        find /tmp/testivai-artifact -type f | sort | head -40
+        find "$ARTIFACT_DIR" -type f | sort | head -40
 
     # ── Step 4: Copy pending baselines into .testivai/baselines/ ───────────
     - name: Apply baseline approvals
@@ -177,10 +211,11 @@ runs:
       env:
         TARGET:        ${{ fromJson(steps.auth.outputs.result).target }}
         BASELINES_DIR: ${{ inputs.baselines-dir }}
+        ARTIFACT_DIR:  ${{ runner.temp }}/testivai-artifact
       run: |
         set -euo pipefail
 
-        PENDING_DIR="/tmp/testivai-artifact/pending-baselines"
+        PENDING_DIR="$ARTIFACT_DIR/pending-baselines"
 
         if [ ! -d "$PENDING_DIR" ]; then
           echo "::error::No pending-baselines found in the artifact."
@@ -193,7 +228,7 @@ runs:
 
         # Resolve snapshot names to approve
         if [ "$TARGET" = "--all" ]; then
-          NAMES=$(ls "$PENDING_DIR")
+          NAMES=$(find "$PENDING_DIR" -mindepth 1 -maxdepth 1 -type d -exec basename {} \;)
         else
           NAMES="$TARGET"
         fi
@@ -201,11 +236,21 @@ runs:
         APPROVED_LIST=""
         SKIPPED_LIST=""
 
+        set -f   # a name like '*' must not glob against the checkout
         for name in $NAMES; do
           SRC="$PENDING_DIR/$name"
           DST="$BASELINES_DIR/$name"
 
-          if [ ! -d "$SRC" ]; then
+          # Names come from the PR comment and from the artifact's directory
+          # names, which the PR's own CI run wrote. Approve only a real
+          # directory directly inside pending-baselines, so no name reaches
+          # outside it or outside the baselines dir.
+          case "$name" in
+            .|..|*/*) known=false ;;
+            *) if [ -d "$SRC" ] && [ ! -L "$SRC" ]; then known=true; else known=false; fi ;;
+          esac
+
+          if [ "$known" != true ]; then
             echo "::warning::Snapshot '$name' not found in pending baselines — skipping."
             SKIPPED_LIST="$SKIPPED_LIST $name"
             continue
@@ -216,6 +261,7 @@ runs:
           echo "  ✓ approved: $name"
           APPROVED_LIST="$APPROVED_LIST $name"
         done
+        set +f
 
         # Trim leading spaces
         APPROVED_LIST="${APPROVED_LIST# }"
@@ -255,46 +301,24 @@ runs:
         git push
 
     # ── Step 6: Post confirmation comment ───────────────────────────────────
+    # Names the approved run and, when publish@v1 has put that run's report on
+    # GitHub Pages, links it and each approved snapshot's card in it (the link
+    # comes from the TestivAI comment, never guessed). Logic: action/dist/approve.cjs.
     - name: Post confirmation comment
       if: ${{ fromJson(steps.auth.outputs.result).skip != true }}
-      uses: actions/github-script@v7
+      uses: actions/github-script@v9
+      # Values arrive through env, never spliced into the script: snapshot
+      # names come from the PR comment and from the PR's own CI artifact.
+      env:
+        TESTIVAI_APPROVE_LIB: ${{ github.action_path }}/../action/dist/approve.cjs
+        APPROVED:     ${{ steps.apply.outputs.approved }}
+        SKIPPED:      ${{ steps.apply.outputs.skipped }}
+        COUNT:        ${{ steps.apply.outputs.count }}
+        ACTOR:        ${{ fromJson(steps.auth.outputs.result).actor }}
+        RUN_ID:       ${{ steps.download.outputs.run-id }}
+        ARTIFACT_DIR: ${{ runner.temp }}/testivai-artifact
       with:
         github-token: ${{ inputs.github-token }}
         script: |
-          const approved = '${{ steps.apply.outputs.approved }}'.trim().split(/\s+/).filter(Boolean);
-          const skipped  = '${{ steps.apply.outputs.skipped  }}'.trim().split(/\s+/).filter(Boolean);
-          const count    = parseInt('${{ steps.apply.outputs.count }}') || 0;
-          const actor    = '${{ fromJson(steps.auth.outputs.result).actor }}';
-
-          let body = '';
-
-          if (count === 0) {
-            body = [
-              `No baselines were updated.`,
-              ``,
-              `Possible reasons:`,
-              `- The snapshot name(s) don't match any pending changes.`,
-              `- The artifact is from a run where no visual differences were detected.`,
-              `- Re-run the OSS visual regression tests and try again.`,
-            ].join('\n');
-          } else {
-            const list = approved.map(n => `- \`${n}\``).join('\n');
-            const skipNote = skipped.length
-              ? `\n\nNot found in pending baselines: ${skipped.map(n => `\`${n}\``).join(', ')}`
-              : '';
-            body = [
-              `**${count} baseline${count === 1 ? '' : 's'} approved** by @${actor}`,
-              ``,
-              list,
-              skipNote,
-              ``,
-              `CI will re-run automatically to confirm everything passes.`,
-            ].join('\n');
-          }
-
-          await github.rest.issues.createComment({
-            owner:        context.repo.owner,
-            repo:         context.repo.repo,
-            issue_number: context.issue.number,
-            body,
-          });
+          const approve = require(process.env.TESTIVAI_APPROVE_LIB);
+          await approve.reply({ github, context, core, env: process.env });

@@ -1,6 +1,6 @@
 # @testivai/witness-selenium
 
-Selenium WebDriver adapter for [TestivAI Witness](https://github.com/testivai/testivai-oss) — local-first visual regression testing with pixel + DOM comparison. No cloud account, nothing uploaded.
+Selenium WebDriver adapter for [TestivAI Witness](https://github.com/testivai/testivai-oss) — local-first visual regression testing with pixel, DOM and computed-style comparison. No account, nothing uploaded.
 
 Shares baselines, tolerances, the HTML report, and the PR approval flow with every other TestivAI adapter (Playwright, WebdriverIO, Python, Java) through one on-disk contract.
 
@@ -38,15 +38,26 @@ await testivai.witness(driver, 'pricing', {
   ignoreSelectors: ['.live-chat', '[data-testid="ad"]'], // hidden from pixels AND the DOM snapshot
   variant: 'firefox',       // baselines keyed as pricing__firefox
   stabilize: false,         // skip animation-freeze + font wait for this capture
-  skipDom: true,            // pixel diff only, no noise hint
+  skipDom: true,            // no DOM diff, noise hint or style check
 });
 ```
 
 Global settings (thresholds, tolerances, `ignoreSelectors`) live in `.testivai/config.json` — see the [main docs](https://github.com/testivai/testivai-oss/tree/main/docs).
 
+## DOM and style check
+
+Each capture writes `dom.html` and `elements.json` (each element's box and computed-style digest) next to the screenshot. When pixels differ and the DOM is identical, the report reads:
+
+- computed styles identical, diff small and scattered → likely render noise (anti-aliasing, font hinting): likely, not proven;
+- computed styles identical, but the diff concentrated in one area or over 1% of pixels → not noise: a bad capture or a change the style check does not cover (size, overflow, transform, images), so compare the images;
+- computed styles differ → a style-only change, which is real, with the restyled elements named;
+- styles not compared (no element map on one side, e.g. `skipElementMap: true` or a blocked collector script) → could be render noise or a stylesheet-only change, so compare the images before approving.
+
+All of these stay `changed` unless you configure a pass criterion; `noiseAutoPass` passes only the first.
+
 ## Full-page screenshots
 
-- **Chrome / Edge** — true full-page capture via CDP (`captureBeyondViewport`), the same mechanism Playwright uses. Automatic; nothing to configure.
+- **Chrome / Edge** — true full-page capture via CDP (`captureBeyondViewport`), the same mechanism Playwright uses. Automatic; nothing to configure. Chrome can return a frame painted for the wrong viewport while it sets up that capture, so the adapter waits for a freshly rendered frame, then captures until two captures in a row are identical (at most four). A stable page costs one extra screenshot; `TESTIVAI_DEBUG=true` logs when captures differed.
 - **Firefox / Safari** — the Selenium JS bindings expose no full-page API, so captures are viewport-sized. Set the window to the size you want compared; runs are consistent either way. (The Python and Java TestivAI adapters do full-page on Firefox via its native API.)
 
 ## Stabilized captures

@@ -33,17 +33,17 @@ jobs:
       contents: read
       id-token: write # required for trusted publishing
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '20'
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
 
       - name: Install workspace deps
         run: pnpm install --frozen-lockfile
@@ -92,7 +92,7 @@ jobs:
           echo "inspecting $wheel_file"
           contents=$(python3 -m zipfile -l "$wheel_file")
           echo "$contents"
-          for asset in testivai/element_map.js testivai/settle.js; do
+          for asset in testivai/element_map.js testivai/settle.js testivai/health_probe.js testivai/render_probe.js; do
             echo "$contents" | grep -q "$asset" || {
               echo "::error::$asset is missing from the built wheel"
               exit 1
@@ -111,6 +111,9 @@ jobs:
           assert expr.startswith("return (function collectElementMap"), "collector did not load"
           settle = _settle_expression(150)
           assert settle.startswith("return (function settleProbe"), "settle probe did not load"
+          from testivai._probes import HEALTH_PROBE, RENDER_PROBE
+          assert HEALTH_PROBE.expression().startswith("(function () {"), "health probe did not load"
+          assert RENDER_PROBE.expression().startswith("(function () {"), "render probe did not load"
           print(f"installed wheel loads the collectors ({testivai.__version__})")
           PY
 
@@ -119,6 +122,6 @@ jobs:
       # PEP 740 attestations by default.
       - name: Publish to PyPI (trusted publishing)
         if: github.event_name == 'push' || inputs.dry_run == false
-        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: python/dist/

@@ -12,6 +12,7 @@
 import {
   parseElementMap,
   attributeRegions,
+  compareStyleHashes,
   detectPageShift,
   type ElementMapEntry,
 } from '../diff/attribution';
@@ -46,6 +47,38 @@ describe('parseElementMap', () => {
     expect(parseElementMap(null)).toEqual([]);
     expect(parseElementMap({})).toEqual([]);
     expect(parseElementMap('x')).toEqual([]);
+  });
+
+  it('keeps the path, the rect and styleHash only; an absent or non-string styleHash reads as empty', () => {
+    expect(
+      parseElementMap([
+        { path: 'body', x: 1, y: 2, width: 3, height: 4, styleHash: 'abcd1234', extra: true },
+        { path: 'body > a', x: 0, y: 0, width: 5, height: 5 },
+        { path: 'body > b', x: 0, y: 0, width: 5, height: 5, styleHash: 42 },
+        { path: 'body > c', x: '0', y: 0, width: 5, height: 5 },
+        { path: 7, x: 0, y: 0, width: 5, height: 5 },
+        null,
+        0,
+      ]),
+    ).toEqual([
+      { path: 'body', x: 1, y: 2, width: 3, height: 4, styleHash: 'abcd1234' },
+      { path: 'body > a', x: 0, y: 0, width: 5, height: 5, styleHash: '' },
+      { path: 'body > b', x: 0, y: 0, width: 5, height: 5, styleHash: '' },
+    ]);
+  });
+
+  it('keeps autoMarginStyleHash when it is a non-empty string', () => {
+    expect(
+      parseElementMap([
+        { path: 'body > ul', x: 0, y: 0, width: 5, height: 5, styleHash: 'aaaa1111', autoMarginStyleHash: 'dddd4444' },
+        { path: 'body > ol', x: 0, y: 0, width: 5, height: 5, styleHash: 'aaaa1111', autoMarginStyleHash: '' },
+        { path: 'body > dl', x: 0, y: 0, width: 5, height: 5, styleHash: 'aaaa1111', autoMarginStyleHash: 7 },
+      ]),
+    ).toEqual([
+      { path: 'body > ul', x: 0, y: 0, width: 5, height: 5, styleHash: 'aaaa1111', autoMarginStyleHash: 'dddd4444' },
+      { path: 'body > ol', x: 0, y: 0, width: 5, height: 5, styleHash: 'aaaa1111' },
+      { path: 'body > dl', x: 0, y: 0, width: 5, height: 5, styleHash: 'aaaa1111' },
+    ]);
   });
 });
 
@@ -150,5 +183,147 @@ describe('detectPageShift', () => {
   it('returns null for identical maps', () => {
     const baseline = [mk(1, 0), mk(2, 50)];
     expect(detectPageShift(baseline, baseline, 2)).toBeNull();
+  });
+});
+
+describe('compareStyleHashes', () => {
+  const bounds = (path: string, styleHash: string): ElementMapEntry => ({
+    path, x: 0, y: 0, width: 100, height: 20, styleHash,
+  });
+
+  it('reports match and mismatch when both sides carry digests', () => {
+    const baseline = [bounds('body > h1', 'aaaa1111'), bounds('body > p', 'bbbb2222')];
+    expect(compareStyleHashes(baseline, baseline)).toEqual({ status: 'match', changed: [] });
+
+    const restyled = [bounds('body > h1', 'cccc3333'), bounds('body > p', 'bbbb2222')];
+    expect(compareStyleHashes(baseline, restyled)).toEqual({
+      status: 'mismatch',
+      changed: ['body > h1'],
+    });
+  });
+
+  it('is unavailable — not a match — when neither side carries a digest', () => {
+    // A hierarchy-derived or bounds-only map (the Extension API asks adapters
+    // for a path and a box, not styles). Comparing '' to '' would render in the
+    // report as "computed styles are identical", which was never measured.
+    const noDigests = [bounds('body > h1', ''), bounds('body > p', '')];
+    expect(compareStyleHashes(noDigests, noDigests)).toEqual({
+      status: 'unavailable',
+      changed: [],
+    });
+  });
+
+  it('is unavailable — not a mismatch — when only one side carries digests', () => {
+    // An adapter that gains (or loses) style support against existing baselines.
+    // Every shared path would otherwise be named as style-changed.
+    const withDigests = [bounds('body > h1', 'aaaa1111'), bounds('body > p', 'bbbb2222')];
+    const noDigests = [bounds('body > h1', ''), bounds('body > p', '')];
+
+    expect(compareStyleHashes(noDigests, withDigests)).toEqual({
+      status: 'unavailable',
+      changed: [],
+    });
+    expect(compareStyleHashes(withDigests, noDigests)).toEqual({
+      status: 'unavailable',
+      changed: [],
+    });
+  });
+
+  it('compares the pairs that do carry digests and ignores the rest', () => {
+    const baseline = [bounds('body > h1', 'aaaa1111'), bounds('body > p', '')];
+    const candidate = [bounds('body > h1', 'cccc3333'), bounds('body > p', 'dddd4444')];
+    // body > p is uncomparable (empty on the baseline side), body > h1 changed.
+    expect(compareStyleHashes(baseline, candidate)).toEqual({
+      status: 'mismatch',
+      changed: ['body > h1'],
+    });
+  });
+
+  it('stays unavailable when either map is empty', () => {
+    const map = [bounds('body > h1', 'aaaa1111')];
+    expect(compareStyleHashes([], map)).toEqual({ status: 'unavailable', changed: [] });
+    expect(compareStyleHashes(map, [])).toEqual({ status: 'unavailable', changed: [] });
+  });
+
+  describe('with autoMarginStyleHash (an auto margin recorded as auto)', () => {
+    const list = (styleHash: string, autoMarginStyleHash?: string): ElementMapEntry => ({
+      ...bounds('body > nav > ul.navbar-nav', styleHash),
+      ...(autoMarginStyleHash === undefined ? {} : { autoMarginStyleHash }),
+    });
+    const brand = bounds('body > nav > a.navbar-brand', 'bbbb2222');
+
+    it('drift through an auto margin: both sides carry it, so it is what is compared', () => {
+      // styleHash differs only by the margin's used px value (the free space).
+      expect(compareStyleHashes([brand, list('aaaa1111', 'dddd4444')], [brand, list('cccc3333', 'dddd4444')])).toEqual({
+        status: 'match',
+        changed: [],
+      });
+    });
+
+    it('both sides carry it and it differs: a real change', () => {
+      expect(compareStyleHashes([brand, list('aaaa1111', 'dddd4444')], [brand, list('aaaa1111', 'eeee5555')])).toEqual({
+        status: 'mismatch',
+        changed: ['body > nav > ul.navbar-nav'],
+      });
+    });
+
+    it('only one side carries it (a baseline captured before, or no Typed OM): styleHash is compared, as before', () => {
+      expect(compareStyleHashes([brand, list('aaaa1111')], [brand, list('cccc3333', 'dddd4444')])).toEqual({
+        status: 'mismatch',
+        changed: ['body > nav > ul.navbar-nav'],
+      });
+      expect(compareStyleHashes([brand, list('aaaa1111', 'dddd4444')], [brand, list('aaaa1111')])).toEqual({
+        status: 'match',
+        changed: [],
+      });
+    });
+  });
+
+  it('lists the changed paths in the candidate map\'s order, skipping paths only one side has', () => {
+    const baseline = [bounds('body > c', 'cccc3333'), bounds('body > a', 'aaaa1111'), bounds('body > b', 'bbbb2222')];
+    const candidate = [
+      bounds('body > a', 'aaaa9999'),
+      bounds('body > new', 'eeee5555'),
+      bounds('body > b', 'bbbb2222'),
+      bounds('body > c', 'cccc9999'),
+    ];
+    expect(compareStyleHashes(baseline, candidate)).toEqual({ status: 'mismatch', changed: ['body > a', 'body > c'] });
+  });
+});
+
+describe('confirmShift: a claimed move must be the same content', () => {
+  const base = { path: 'body > div:nth-of-type(2)', x: 0, y: 100, width: 100, height: 40, styleHash: 'h' };
+  const cand = { ...base, y: 84 };
+  const region = { x: 0, y: 84, width: 100, height: 56, diffPixels: 500, diffPercent: 1 };
+
+  it('a pair the check rejects reads "changed", not "shifted"', () => {
+    const [r] = attributeRegions([region], [base], [cand], () => false);
+    expect(r.classification).toBe('change');
+    expect(r.shift).toBeUndefined();
+    expect(r.elements?.[0].role).toBe('changed');
+  });
+
+  it('a pair the check confirms is still a shift', () => {
+    const [r] = attributeRegions([region], [base], [cand], () => true);
+    expect(r.classification).toBe('shift');
+    expect(r.shift).toEqual({ dx: 0, dy: -16 });
+  });
+
+  it('the check sees the baseline and candidate rects', () => {
+    const seen: unknown[] = [];
+    attributeRegions([region], [base], [cand], (b, c) => {
+      seen.push([b.y, c.y]);
+      return true;
+    });
+    expect(seen.length).toBeGreaterThan(0);
+    for (const call of seen) expect(call).toEqual([100, 84]);
+  });
+
+  it('detectPageShift counts only confirmed moves', () => {
+    const els = [0, 1, 2, 3].map((i) => ({ path: `body > div:nth-of-type(${i + 2})`, x: 0, y: 100 + i * 50, width: 100, height: 40, styleHash: 'h' }));
+    const moved = els.map((e) => ({ ...e, y: e.y - 16 }));
+    expect(detectPageShift(els, moved)).toMatchObject({ dy: -16, count: 4 });
+    expect(detectPageShift(els, moved, 3, () => false)).toBeNull();
+    expect(detectPageShift(els, moved, 3, () => true)).toMatchObject({ dy: -16, count: 4 });
   });
 });

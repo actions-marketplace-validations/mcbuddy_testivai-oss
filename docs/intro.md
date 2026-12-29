@@ -50,14 +50,16 @@ Optional tolerance and capture settings (all have safe defaults):
 |---|---|---|
 | `maxDiffPercent` | `0` | Diffs at or below this percentage report as **passed** — your team's tolerance dial |
 | `maxDiffPixels` | unset | Absolute variant: pass when changed-pixel count is at or below this |
-| `noiseAutoPass` | `false` | Auto-pass diffs whose DOM is structurally identical (the noise hint), up to `noiseMaxDiffPercent` |
+| `noiseAutoPass` | `false` | Auto-pass likely render noise, up to `noiseMaxDiffPercent`: only diffs whose DOM is structurally identical (`dom.noiseHint`) **and** whose computed styles were compared and match (`dom.styleCheck: "match"`). It never passes a diff whose styles were not compared (`"unavailable"`) or changed (`"mismatch"`), nor one concentrated in one area (every region within a box covering at most a third of the page). **Changed in this release:** `@testivai/witness` 2.1.1 and earlier also passed diffs whose styles were not compared, and diffs concentrated in one area |
 | `noiseMaxDiffPercent` | `1` | Upper bound (diff %) for `noiseAutoPass` |
 | `stabilize` | `true` | Freeze animations/transitions, hide the caret, and wait for web fonts before every capture |
 | `ignoreSelectors` | `[]` | Elements hidden (`visibility: hidden`) during capture — timestamps, ads, live widgets |
 | `mask` | `[]` | Areas excluded from the pixel diff and hatched in the report — selectors or geometric regions ([details](./comparison.md)) |
-| `diffRegions` | `{minSize: 10, mergeDistance: 12}` | Diff clustering tunables: noise floor + merge gap ([details](./comparison.md)) |
-| `shiftTolerance` | unset | Pass diffs that are pure vertical shifts up to N pixels — content moved, nothing changed |
+| `diffRegions` | `{minSize: 10, mergeDistance: 12}` | Diff clustering tunables: smallest listed region + merge gap ([details](./comparison.md)) |
+| `shiftTolerance` | unset | Pass diffs where every changed region is a pure element shift of at most N px per axis — content moved, nothing changed (needs element maps on both sides) |
+| `elementIdAttributes` | unset | Opt-in: attribute names such as `["data-testid"]` that anchor element paths, so a region reads `div[data-testid="board"]` instead of a long `div.css-…:nth-of-type(4)` chain, and content inserted above an anchored element reads as a shift instead of a change. Unset, paths are unchanged. Re-approve baselines after turning it on: styles are not compared across paths built with different settings ([details](./how-it-works.md#element-paths)) |
 | `volatileAttributes` | `[]` | Attributes whose *value* is ignored by the DOM diff (presence still counts) |
+| `mcpApprovalPrompt` | `true` | [`@testivai/mcp`](./mcp.md#turning-the-approval-prompt-off): the approve tools ask a person on every call. `false` lets them follow your client's own permission settings |
 | `baselinesDir` | `.testivai/baselines` | Where baselines live; supports a `{platform}` token for per-OS baselines |
 | `failOnDiff` | `false` | Exit non-zero on changes without passing `--fail-on-diff` |
 | `failOnMissing` | `true` | Exit 3 when a committed baseline receives no capture (silent coverage loss) |
@@ -68,7 +70,7 @@ Crawler-only fields, used by `testivai witness <url>`: `pages`, `maxPages` (defa
 The full list with types lives in `LocalConfig` — see
 [`packages/witness/src/config/local-config.ts`](https://github.com/testivai/testivai-oss/blob/main/packages/witness/src/config/local-config.ts).
 
-Auto-passed snapshots keep their diff image and are labeled in the report and in `results.json` (`autoPassed: "threshold" | "noise" | "shift"`), so tolerance never hides information — it just stops demanding review for changes you've declared acceptable.
+Nothing auto-passes until you set one of these criteria. Auto-passed snapshots keep their diff image and are labeled in the report and in `results.json` (`autoPassed: "threshold" | "noise" | "shift"`), so tolerance never hides information — it just stops demanding review for changes you've declared acceptable.
 
 ### 3. Add the reporter
 
@@ -89,11 +91,11 @@ export default defineConfig({
 
 ```ts
 import { test } from '@playwright/test';
-import { testivai } from '@testivai/witness-playwright';
+import { witness } from '@testivai/witness-playwright';
 
 test('homepage looks correct', async ({ page }, testInfo) => {
   await page.goto('http://localhost:3000');
-  await testivai.witness(page, testInfo, 'homepage');
+  await witness(page, testInfo, 'homepage');
 });
 ```
 
@@ -261,8 +263,9 @@ visual-report/
 - **[vs. rolling your own (Selenium)](./vs-selenium-tooling.md)** — for Selenium suites, where there is no built-in
 - **[Philosophy](./philosophy.md)** — local-first detection, bring-your-own-model AI
 - **[MCP server](./mcp.md)** — hand your agent the evidence; your model does the reasoning
+- **[Claude Code plugin](./guides/ai-agents.md#claude-code--the-report-as-a-whole-page-in-the-app)** — the whole report, screenshots included, inside Claude Code
 - **[Maintenance & roadmap](./maintenance.md)** — who builds this, cadence, and what happens if it stops
 - **[Playwright adapter](./frameworks/playwright.md)** / **[WebdriverIO adapter](./frameworks/webdriverio.md)**
-- **[GitHub Action](./github-action.md)** — post results to PRs
+- **[GitHub Action](./github-action.md)** — post results to PRs, approve from a comment, publish each run's report to [GitHub Pages](./github-action.md#reports-on-github-pages), and have Claude triage each diff with `review@v1` ([AI triage](./github-action.md#ai-triage-of-every-diff))
 - **[Extension API](./extension-api.md)** — write a community adapter for your framework
 - **[Guides: CI/CD](./guides/ci-cd.md)** — running OSS lane in GitHub Actions

@@ -19,7 +19,7 @@ jobs:
         node: ['20', '22']
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       # Setup pnpm BEFORE setup-node so setup-node's pnpm cache can find it.
       # No `version:` — pnpm/action-setup@v6 reads it from the
@@ -29,7 +29,7 @@ jobs:
         uses: pnpm/action-setup@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
           cache: 'pnpm'
@@ -91,8 +91,8 @@ jobs:
     name: Python adapter (pytest)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Install and test
@@ -101,18 +101,52 @@ jobs:
           pip install -e . pytest
           pytest tests/ -q
 
+  # The Python adapters in a real Chrome (a stylesheet that answers 404 must
+  # leave a failure in the capture's `health`, and the real compare must call
+  # the capture unhealthy), and their provenance and health helpers against
+  # the JS originals. Locally both groups skip without a browser or the built
+  # JS; here *_TESTS=required makes a skip a failure. GitHub's ubuntu image
+  # ships Google Chrome with a matching chromedriver.
+  python-adapter-browser:
+    name: Python adapter (Chrome, JS parity)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '20'
+          cache: 'pnpm'
+      - name: Build @testivai/witness (the JS helpers and the testivai CLI)
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @testivai/witness build
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install and test
+        working-directory: python
+        env:
+          TESTIVAI_BROWSER_TESTS: required
+          TESTIVAI_PARITY_TESTS: required
+        run: |
+          pip install -e '.[playwright,selenium]' pytest
+          TESTIVAI_CHROME_PATH="$(command -v google-chrome)" pytest tests/ -q -rs
+
   ruby-adapter:
     name: Ruby adapter (RSpec)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: '3.2'
           working-directory: ruby
       # The specs execute the generated element-map collector through Node
       # against a duck-typed DOM, so Node must be present.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '20'
       - name: Install and test
@@ -125,8 +159,8 @@ jobs:
     name: Java adapter (JUnit)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
@@ -153,13 +187,13 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: '20'
           cache: 'pnpm'
@@ -249,3 +283,114 @@ jobs:
             TESTIVAI_CHROME_PATH="$(command -v google-chrome || command -v chromium-browser)" \
             npx testivai witness http://localhost:3001 --pages "/"
           test -f visual-report/results.json
+
+  # The Expo example (examples/expo-web) is a standalone project, kept out of
+  # the workspace install: Expo pins its own React Native toolchain. It runs
+  # against the packed tarballs of this commit (the published packages may
+  # not have the features it uses yet), on Pixel 7 (Chromium) and iPhone 13
+  # (WebKit): capture, approve, capture again and pass, then a planted
+  # StyleSheet change that must fail the gate as a style-only change on the
+  # button, named by its testID.
+  expo-example:
+    name: Expo example (react-native-web)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          # Expo SDK 58 needs Node 22.13 or later.
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Install and build the workspace
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Pack witness and the Playwright adapter
+        run: |
+          for pkg in witness playwright; do
+            mkdir -p "$RUNNER_TEMP/tarballs/$pkg"
+            ( cd "packages/$pkg" && pnpm pack --pack-destination "$RUNNER_TEMP/tarballs/$pkg" )
+          done
+
+      - name: Install the example with this commit's packages
+        working-directory: examples/expo-web
+        run: |
+          npm ci --no-audit --no-fund
+          npm install --no-save --no-audit --no-fund "$RUNNER_TEMP"/tarballs/*/*.tgz
+          npx playwright install --with-deps chromium webkit
+
+      - name: Baseline, approve, then an unchanged run passes
+        working-directory: examples/expo-web
+        run: |
+          npm run build:web
+          npx playwright test
+          npx testivai approve --all
+          npx playwright test
+          npx testivai report --fail-on-diff
+
+      - name: A StyleSheet change fails the gate, style-only on the button
+        working-directory: examples/expo-web
+        run: |
+          sed -i 's/#1565c0/#c62828/' App.js
+          npm run build:web
+          npx playwright test
+          if npx testivai report --fail-on-diff; then
+            echo "::error::the recoloured button did not fail the gate"
+            exit 1
+          fi
+          node -e '
+            const r = require("./visual-report/results.json");
+            const want = ["orders__pixel-7", "orders__iphone-13"];
+            for (const name of want) {
+              const s = r.snapshots.find((x) => x.name === name);
+              if (!s) throw new Error("no result for " + name);
+              console.log(name, s.status, JSON.stringify(s.dom));
+              if (s.status !== "changed") throw new Error(name + ": not changed");
+              if (!s.dom || s.dom.changed !== false) throw new Error(name + ": the DOM should read unchanged");
+              if (s.dom.styleCheck !== "mismatch") throw new Error(name + ": no style mismatch");
+              if (!s.dom.styleChanges.elements.includes("div[data-testid=\"track-order\"]")) throw new Error(name + ": not attributed to the button");
+            }
+          '
+
+      - name: Upload the visual report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: expo-example-visual-report
+          path: examples/expo-web/visual-report
+          if-no-files-found: ignore
+
+  claude-plugin:
+    name: Claude Code plugin (testivai-report)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      # The function-hooks API the plugin uses is early access and can change
+      # between Claude Code releases, so the version is pinned to the one the
+      # plugin's tests were written against. Bump it on purpose, with the tests.
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code@2.1.310
+
+      # validate reads the manifest and the hooks module as the engine will;
+      # test runs tests/*.test.ts(x) against the engine itself, no account needed.
+      - name: Validate and test the plugin
+        run: |
+          claude plugin validate plugins/claude-code/testivai-report
+          claude plugin test plugins/claude-code/testivai-report

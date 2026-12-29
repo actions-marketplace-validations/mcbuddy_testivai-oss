@@ -57,10 +57,10 @@ export interface LaunchedChrome {
   kill: () => void;
 }
 
-/** Wait until the DevTools endpoint answers, up to timeoutMs. */
-async function waitForDevtools(port: number, timeoutMs: number): Promise<boolean> {
+/** Wait until the DevTools endpoint answers, up to timeoutMs, or until stop() says to give up. */
+async function waitForDevtools(port: number, timeoutMs: number, stop: () => boolean): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  while (Date.now() < deadline && !stop()) {
     const ok = await new Promise<boolean>((resolve) => {
       const req = http.get({ host: '127.0.0.1', port, path: '/json/version', timeout: 1000 }, (res) => {
         res.resume();
@@ -119,17 +119,51 @@ export function chromeLaunchArgs(port: number, userDataDir: string): string[] {
   return args;
 }
 
+const DEFAULT_STARTUP_TIMEOUT_MS = 30_000;
+/** How much of Chrome's stderr to keep for error messages. */
+const STDERR_TAIL_CHARS = 4_000;
+
 /**
- * Launch a throwaway headless Chrome with remote debugging enabled.
- * Uses a temp profile so the user's browser state is never touched.
+ * How long to wait for Chrome's DevTools endpoint. A cold CI runner can take
+ * longer than a laptop; a Chrome that crashes is detected on exit instead of
+ * waiting this out. Override with TESTIVAI_CHROME_STARTUP_TIMEOUT_MS.
  */
-export async function launchChrome(executable: string, port: number): Promise<LaunchedChrome> {
+export function chromeStartupTimeoutMs(): number {
+  const raw = Number(process.env.TESTIVAI_CHROME_STARTUP_TIMEOUT_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_STARTUP_TIMEOUT_MS;
+}
+
+/** One Chrome process and what it said, while it starts. */
+interface Attempt {
+  child: ChildProcess;
+  userDataDir: string;
+  stderr: () => string;
+  /** Why the process ended (exit code, signal or spawn error), or null while it runs. */
+  ended: () => string | null;
+  kill: () => void;
+}
+
+function spawnChrome(executable: string, port: number): Attempt {
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'testivai-chrome-'));
-
-  const args = chromeLaunchArgs(port, userDataDir);
-
   logger.debug(`Launching Chrome: ${executable}`);
-  const child: ChildProcess = spawn(executable, args, { stdio: 'ignore' });
+  const child: ChildProcess = spawn(executable, chromeLaunchArgs(port, userDataDir), { stdio: ['ignore', 'ignore', 'pipe'] });
+
+  // Keep the tail of stderr for error messages, and keep draining it for the
+  // life of the process so a chatty Chrome never blocks on a full pipe.
+  let stderr = '';
+  child.stderr?.on('data', (chunk: Buffer) => {
+    stderr = (stderr + chunk.toString()).slice(-STDERR_TAIL_CHARS);
+  });
+
+  // A Chrome that exits (or never spawns) will not open the endpoint: stop
+  // waiting and say why, instead of reporting a timeout.
+  let ended: string | null = null;
+  child.once('exit', (code, signal) => {
+    ended ??= code !== null ? `code ${code}` : `signal ${signal}`;
+  });
+  child.once('error', (err) => {
+    ended ??= err.message;
+  });
 
   const kill = (): void => {
     try {
@@ -143,20 +177,91 @@ export async function launchChrome(executable: string, port: number): Promise<La
       // best-effort temp cleanup
     }
   };
+  return { child, userDataDir, stderr: () => stderr, ended: () => ended, kill };
+}
 
-  const ready = await waitForDevtools(port, 12_000);
-  if (!ready) {
-    kill();
-    const sandboxHint = needsNoSandbox()
-      ? ''
-      : ' If this is a container, Chrome may be refusing to start because its ' +
-        'sandbox is unavailable — set TESTIVAI_CHROME_NO_SANDBOX=1.';
+/**
+ * The port Chrome chose for --remote-debugging-port=0: the first line of the
+ * DevToolsActivePort file it writes into its profile once the endpoint is open.
+ */
+function readActivePort(userDataDir: string): number | null {
+  try {
+    const port = Number(fs.readFileSync(path.join(userDataDir, 'DevToolsActivePort'), 'utf8').split('\n')[0]);
+    return Number.isInteger(port) && port > 0 ? port : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The endpoint's port once it answers, or null when the time runs out or Chrome exits. */
+async function waitForEndpoint(attempt: Attempt, port: number, timeoutMs: number): Promise<number | null> {
+  const deadline = Date.now() + timeoutMs;
+  const stop = () => attempt.ended() !== null;
+  let actual = port;
+  while (actual === 0 && Date.now() < deadline && !stop()) {
+    actual = readActivePort(attempt.userDataDir) ?? 0;
+    if (actual === 0) await new Promise((r) => setTimeout(r, 100));
+  }
+  if (actual === 0) return null;
+  const ready = await waitForDevtools(actual, Math.max(deadline - Date.now(), 1), stop);
+  return ready ? actual : null;
+}
+
+function launchHints(): string {
+  const sandboxHint = needsNoSandbox()
+    ? ''
+    : ' If this is a container, Chrome may be refusing to start because its ' +
+      'sandbox is unavailable — set TESTIVAI_CHROME_NO_SANDBOX=1.';
+  return ' Set TESTIVAI_CHROME_PATH to a working Chrome/Chromium binary if the auto-detected one is broken.' + sandboxHint;
+}
+
+function stderrSection(label: string, stderr: string): string {
+  return stderr.trim() ? `\n${label} (last ${STDERR_TAIL_CHARS} characters at most):\n${stderr.trim()}` : '';
+}
+
+/**
+ * Launch a throwaway headless Chrome with remote debugging enabled.
+ *
+ * Without `port` (or with 0), Chrome picks a free port itself and the launcher
+ * reads it from DevToolsActivePort, so a port another process holds cannot
+ * make the launch fail. A Chrome that exits fails at once. A Chrome that is
+ * still running but has not opened its endpoint by half the startup timeout
+ * (TESTIVAI_CHROME_STARTUP_TIMEOUT_MS) is killed and launched once more: on
+ * CI runners Chrome now and then stalls early in startup, and a second launch
+ * starts normally.
+ */
+export async function launchChrome(executable: string, port = 0): Promise<LaunchedChrome> {
+  const timeoutMs = chromeStartupTimeoutMs();
+  const started = Date.now();
+
+  const first = spawnChrome(executable, port);
+  const firstPort = await waitForEndpoint(first, port, timeoutMs / 2);
+  if (firstPort !== null) return { port: firstPort, kill: first.kill };
+  first.kill();
+  const firstEnded = first.ended();
+  if (firstEnded !== null) {
     throw new Error(
-      `Chrome did not open its debugging endpoint on port ${port} within 12s. ` +
-        `Set TESTIVAI_CHROME_PATH to a working Chrome/Chromium binary if the auto-detected one is broken.` +
-        sandboxHint,
+      `Chrome exited before opening its debugging endpoint (${firstEnded}).` + launchHints() + stderrSection('Chrome stderr', first.stderr()),
     );
   }
 
-  return { port, kill };
+  logger.warn(
+    `Chrome did not open its debugging endpoint within ${timeoutMs / 2000}s; launching it once more.` +
+      stderrSection('Chrome stderr', first.stderr()),
+  );
+  const second = spawnChrome(executable, port);
+  const secondPort = await waitForEndpoint(second, port, Math.max(timeoutMs - (Date.now() - started), 1));
+  if (secondPort !== null) return { port: secondPort, kill: second.kill };
+  second.kill();
+  const what =
+    second.ended() !== null
+      ? `Chrome stalled, then exited before opening its debugging endpoint (${second.ended()}).`
+      : `Chrome did not open its debugging endpoint within ${timeoutMs / 1000}s (launched twice). ` +
+        'Set TESTIVAI_CHROME_STARTUP_TIMEOUT_MS to wait longer.';
+  throw new Error(
+    what +
+      launchHints() +
+      stderrSection('First launch, Chrome stderr', first.stderr()) +
+      stderrSection('Second launch, Chrome stderr', second.stderr()),
+  );
 }

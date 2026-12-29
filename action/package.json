@@ -5,7 +5,7 @@
   "description": "GitHub Action to post TestivAI visual regression results to PRs",
   "main": "dist/index.js",
   "scripts": {
-    "build": "esbuild src/index.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist/index.js",
+    "build": "esbuild src/index.ts --bundle --platform=node --target=node24 --format=cjs --outfile=dist/index.js && esbuild src/review.ts --bundle --platform=node --target=node24 --format=cjs --outfile=dist/review.cjs && esbuild src/publish.ts --bundle --platform=node --target=node24 --format=cjs --outfile=dist/publish.cjs && esbuild src/approve.ts --bundle --platform=node --target=node24 --format=cjs --outfile=dist/approve.cjs",
     "test": "jest"
   },
   "repository": {
@@ -26,14 +26,16 @@
     "cypress"
   ],
   "devDependencies": {
-    "@actions/artifact": "^6.2.1",
+    "@actions/artifact": "^6.3.1",
     "@actions/core": "^3.0.1",
     "@actions/github": "^6.0.0",
     "@types/jest": "^30.0.0",
-    "@types/node": "^25.6.1",
+    "@types/node": "^20.19.43",
     "esbuild": "^0.28.2",
-    "jest": "^30.4.2",
-    "ts-jest": "^29.4.12",
-    "typescript": "^6.0.3"
+    "fflate": "0.8.3",
+    "jest": "^30.5.2",
+    "ts-jest": "^29.4.15",
+    "typescript": "^6.0.3",
+    "yaml": "^2.9.1"
   }
 }

@@ -1,0 +1,9 @@
+{
+  "autoOpen": false,
+  "elementIdAttributes": [
+    "data-testid"
+  ],
+  "volatileAttributes": [
+    "class"
+  ]
+}
